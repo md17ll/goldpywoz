@@ -1,0 +1,58 @@
+"""Shared on-demand diagnostics for Telegram and the desktop. No order placement."""
+from ai_engine import safe_text
+from risk_manager import risk_config_valid
+
+def key_summary(result):
+    if not result.get("ok"): return result.get("reason","فشل فحص المفتاح")
+    lines=[result["reason"]]
+    if result.get("limit") is not None: lines.append(f"حد المفتاح: {result['limit']:.4g} USD")
+    if result.get("remaining") is not None: lines.append(f"المتبقي من حد المفتاح: {result['remaining']:.4g} USD")
+    if result.get("usage") is not None: lines.append(f"الاستخدام: {result['usage']:.4g} USD")
+    free=result.get("free_requests")
+    if isinstance(free,dict):
+        remaining=free.get("remaining")
+        if isinstance(remaining,(int,float)): lines.append(f"الطلبات المجانية المتبقية وفق المفتاح: {remaining}")
+    return "\n".join(lines)
+
+def model_summary(result):
+    rows=[result.get("reason","تعذر الاختبار")]
+    if result.get("model"): rows.append("النموذج: "+result["model"])
+    if result.get("provider"): rows.append("المزود: "+result["provider"])
+    return "\n".join(rows)
+
+def system_report(controller,telegram_state=None,check_key=True,check_model=False,telegram_check=None):
+    cfg=controller.settings.snapshot()
+    secrets=(cfg.get("openrouter_key",""),cfg.get("telegram_token",""))
+    bridge=controller.bridge; journal=controller.journal
+    rows=[]
+    def add(name,outcome,detail): rows.append((name,outcome,safe_text(detail,secrets,1000)))
+    def check(name,fn):
+        try: add(name,"PASS",fn())
+        except Exception as exc: add(name,"FAIL",str(exc))
+    check("قاعدة البيانات",lambda: f"السجل قابل للقراءة ({len(journal.recent(5))} أحداث حديثة)")
+    if bridge.api is not None: add("مكتبة MT5","PASS",getattr(bridge.api,"__version__","Loaded"))
+    else: add("مكتبة MT5","FAIL",bridge.import_error or "غير محملة")
+    try:
+        s=bridge.snapshot()
+        add("اتصال Exness","PASS",s["server"]+" | "+("Demo" if s["demo"] else "Live (قراءة فقط)"))
+        add("إذن التداول الآلي","PASS" if s["trade_allowed"] and s["demo"] else "WARN",
+            "مسموح على Demo" if s["trade_allowed"] and s["demo"] else "غير جاهز لتنفيذ Demo — لا تنفذ صفقات")
+    except Exception as exc:
+        add("اتصال Exness","FAIL",str(exc));add("إذن التداول الآلي","WARN","لم يتحقق الاتصال")
+    check("الأسعار والشموع",lambda: bridge.market()["symbol"]+" | M1 · M5 · M15 · H1")
+    check("سجل الصفقات",lambda: f"صافي صفقات البوت اليوم UTC: {bridge.daily_pnl()['net']:.2f}")
+    if telegram_check:
+        check("Telegram",telegram_check)
+    elif telegram_state: add("Telegram","PASS" if telegram_state=="متصل" else "WARN",telegram_state)
+    add("إدارة المخاطر","PASS" if risk_config_valid(cfg) else "WARN","مضبوطة" if risk_config_valid(cfg) else "تحتاج ضبط الحدود قبل بدء التداول")
+    enabled,signal=controller.status()
+    add("التداول","WARN" if enabled else "PASS","Demo نشط" if enabled else "متوقف؛ لا يوجد تنفيذ آلي")
+    if check_key:
+        result=controller.ai.key_status(cfg); add("مفتاح OpenRouter","PASS" if result.get("ok") else "FAIL",key_summary(result))
+    if check_model:
+        result=controller.ai.test_model(cfg); add("اختبار النموذج","PASS" if result.get("ok") else "FAIL",model_summary(result))
+    return rows
+
+def report_text(rows):
+    symbols={"PASS":"✅","FAIL":"❌","WARN":"⚠️"}
+    return "\n\n".join(f"{symbols.get(state,'•')} {name}\n{detail}" for name,state,detail in rows)

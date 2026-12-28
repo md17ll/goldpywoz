@@ -3,11 +3,15 @@ import math
 from decimal import Decimal, ROUND_FLOOR
 
 def positive(value):
-    try: return math.isfinite(float(value)) and float(value)>0
+    try: return not isinstance(value,bool) and math.isfinite(float(value)) and float(value)>0
     except (TypeError, ValueError): return False
 
 def risk_config_valid(c):
-    return all(positive(c.get(k)) for k in ("risk_budget","max_daily_loss","max_lot","max_spread")) and c["risk_budget"] <= c["max_daily_loss"]
+    required=("risk_budget","max_daily_loss","max_lot","max_spread")
+    if not all(type(c.get(k)) in (int,float) and positive(c[k]) for k in required): return False
+    target=c.get("daily_profit_limit",0)
+    interval=c.get("interval",60)
+    return (c["risk_budget"]<=c["max_daily_loss"] and type(target) in (int,float) and math.isfinite(target) and target>=0 and type(interval) in (int,float) and 30<=interval<=3600)
 
 def floor_volume(value, step):
     v, s = Decimal(str(value)), Decimal(str(step))

@@ -8,6 +8,14 @@ class Journal:
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER, level TEXT, message TEXT)")
             self.db.execute("CREATE TABLE IF NOT EXISTS attempts (account TEXT, bar INTEGER, PRIMARY KEY(account,bar))")
+            self.db.execute("CREATE TABLE IF NOT EXISTS ui_panel (identity TEXT PRIMARY KEY, message_id INTEGER NOT NULL)")
+    def get_panel(self, identity):
+        with self.lock:
+            row=self.db.execute("SELECT message_id FROM ui_panel WHERE identity=?", (identity,)).fetchone()
+            return row[0] if row else None
+    def save_panel(self, identity, message_id):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO ui_panel VALUES (?,?)", (identity, message_id))
     def add(self, level, message):
         with self.lock, self.db:
             self.db.execute("INSERT INTO events(ts,level,message) VALUES (?,?,?)", (int(time.time()), level, str(message)[:1500]))

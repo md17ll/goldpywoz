@@ -8,10 +8,11 @@ from ai_engine import AIEngine, SCHOOLS, request_json
 from mt5_connector import GoldMT5Connector, SYMBOL, BridgeError
 from controller import Controller
 from bot import Telegram
-from risk_manager import positive
+from risk_manager import positive, risk_config_valid
+from diagnostics import system_report, report_text
 import webbrowser
 
-VERSION="1.0.1"
+VERSION="1.0.2"
 TR={'Overview': 'الرئيسية', 'Account': 'حساب التداول', 'Services': 'الخدمات والربط', 'Risk & strategy': 'المخاطر والاستراتيجية', 'Diagnostics': 'فحص حالة النظام', 'Activity': 'سجل النشاط', 'Balance': 'الرصيد', 'Equity': 'السيولة', 'Gold bid / ask': 'أسعار بيع / شراء الذهب', 'Open positions': 'الصفقات المفتوحة', 'System status': 'حالة النظام', 'AI engine': 'الذكاء الاصطناعي', 'Execution': 'التداول', 'Latest AI analysis': 'آخر تحليل ذكي', 'Analyze now': 'تحليل الآن', 'Start demo': 'تشغيل تجريبي', 'Stop': 'إيقاف', 'Emergency close': 'إغلاق طارئ', 'Connect to MetaTrader 5': 'ربط حساب MetaTrader 5', 'Trading login (optional for auto-detect)': 'رقم حساب التداول (اختياري للاكتشاف التلقائي)', 'Trading server (exact name in Exness)': 'اسم سيرفر Exness', 'Trading password (not saved or sent to Telegram)': 'كلمة مرور التداول (لا تحفظ خارج MT5)', 'MT5 executable path (optional)': 'مسار منصة MT5 (اختياري)', 'Browse terminal…': 'اختيار ملف المنصة', 'Auto-detect': 'اكتشاف تلقائي', 'Connect account': 'ربط الحساب', 'Disconnect': 'فصل الحساب', 'Secure service configuration': 'إعدادات الربط الآمنة', 'Telegram bot token': 'توكن بوت تيليغرام', 'Telegram owner numeric ID': 'معرّف تيليغرام الخاص بك', 'OpenRouter API key': 'مفتاح OpenRouter', 'OpenRouter model ID': 'اسم نموذج الذكاء الاصطناعي', 'Save encrypted settings': 'حفظ مشفّر', 'Start Telegram': 'تشغيل البوت', 'Stop Telegram': 'إيقاف البوت', 'Demo risk controls': 'إدارة مخاطر الحساب التجريبي', 'Strategy': 'الاستراتيجية', 'Risk per trade (USD)': 'المخاطرة لكل صفقة (دولار)', 'Daily loss limit (USD)': 'حد الخسارة اليومية (دولار)', 'Daily profit limit (0 = off)': 'حد الربح اليومي (0 = إلغاء)', 'Maximum lot': 'الحد الأقصى للوت', 'Maximum spread (price units)': 'أقصى سبريد (بوحدة السعر)', 'Analysis interval (seconds)': 'فترة التحليل (ثانية)', 'Save risk settings': 'حفظ إعدادات المخاطر', 'Full system diagnostics': 'فحص شامل للنظام', 'Run diagnostics': 'بدء الفحص', 'Reconnect MT5': 'إعادة ربط MT5', 'Local event journal': 'سجل الأحداث المحلي', 'Refresh': 'تحديث', 'DEMO EXECUTION ONLY': 'تنفيذ تجريبي فقط', 'Live accounts: read-only': 'الحساب الحقيقي: قراءة فقط'}
 BG="#11141a"; PANEL="#1b2029"; CARD="#222935"; GOLD="#e3b969"
 TEXT="#f2f3f5"; MUTED="#a2adbd"; GREEN="#63dbab"; RED="#ff8d8d"; BLUE="#9fbfea"
@@ -144,7 +145,14 @@ class App:
         if updates["owner_id"] and (not updates["owner_id"].isdigit() or int(updates["owner_id"])<=0):
             self.toast("Owner ID must be numeric.",RED); return
         if not updates["model"]: self.toast("Enter a model ID.",RED); return
-        self.task("Saving…",lambda:self.settings.save(updates),lambda _:self.toast("Settings encrypted and saved",GREEN))
+        def job():
+            old=self.settings.snapshot()
+            if any(old[k]!=updates[k] for k in ("openrouter_key","model","telegram_token","owner_id")):
+                self.controller.set_enabled(False)
+            if any(old[k]!=updates[k] for k in ("telegram_token","owner_id")):
+                self.telegram.stop()
+            self.settings.save(updates)
+        self.task("Saving…",job,lambda _:self.toast("Settings encrypted and saved",GREEN))
     def start_telegram(self):
         try: self.telegram.start(); self.toast("Telegram connecting…",GOLD)
         except Exception as exc: self.toast(str(exc),RED)
@@ -158,13 +166,16 @@ class App:
             fields.grid_columnconfigure(i%2,weight=1,uniform="field")
             f=tk.Frame(fields,bg=PANEL,padx=5); f.grid(row=i//2,column=i%2,sticky="ew")
             self.field(f,l,k,c[k])
-        self.button(x,"Save risk settings",self.save_risk,"gold").pack(anchor="w",pady=16)
+        self.vars["remote_demo_enabled"]=tk.BooleanVar(value=bool(c.get("remote_demo_enabled")))
+        tk.Checkbutton(x,text="السماح بتشغيل Demo من تيليغرام (اختياري)",variable=self.vars["remote_demo_enabled"],bg=PANEL,fg=TEXT,selectcolor=CARD,activebackground=PANEL,activeforeground=TEXT).pack(anchor="w",pady=(5,0))
+        self.button(x,"Save risk settings",self.save_risk,"gold").pack(anchor="w",pady=8)
         self.label(x,"No real orders. Daily P&L uses UTC and only this bot's magic number.\nLoss limit is a pre-trade guard, not a guarantee against price gaps or slippage.",10,MUTED,justify="left",wraplength=650).pack(anchor="w")
     def save_risk(self):
         try:
             data={k:float(self.vars[k].get()) for k in ("risk_budget","max_daily_loss","daily_profit_limit","max_lot","max_spread","interval")}
             if not all(positive(data[k]) for k in ("risk_budget","max_daily_loss","max_lot","max_spread","interval")) or not 30<=data["interval"]<=3600 or data["risk_budget"]>data["max_daily_loss"] or not 0<=data["daily_profit_limit"]<1e9: raise ValueError()
             data["interval"]=int(data["interval"]); data["school"]=self.vars["school"].get()
+            data["remote_demo_enabled"]=self.vars["remote_demo_enabled"].get()
         except ValueError: self.toast("Set valid positive limits and interval 30–3600 seconds.",RED); return
         def job():
             self.controller.set_enabled(False); self.settings.save(data)
@@ -175,47 +186,31 @@ class App:
         self.diag=tk.Text(x,bg=CARD,fg=TEXT,font=("Consolas",11),bd=0,wrap="word",height=14,padx=12,pady=12); self.diag.pack(fill="both",expand=True,pady=10); self.diag.insert("end","Run the checks to see verified results."); self.diag.configure(state="disabled")
         ctl=tk.Frame(x,bg=PANEL); ctl.pack(fill="x")
         self.button(ctl,"Run diagnostics",self.diagnostics,"gold").pack(side="left")
+        self.button(ctl,"اختبار النموذج",self.test_model,"normal").pack(side="left",padx=6)
         self.button(ctl,"Reconnect MT5",lambda:self.task("Reconnecting…",self.reconnect,lambda s:self.toast("Connected: "+s["server"],GREEN)),"green").pack(side="left",padx=6)
     def reconnect(self):
         self.controller.set_enabled(False)
         return self.bridge.connect(path=self.settings.snapshot()["terminal_path"])
-    def diagnostics(self):
+    def test_model(self):
+        if messagebox.askyesno("OpenRouter","اختبار قصير للنموذج، قد يستهلك الرصيد. لا يفتح صفقات. متابعة؟"):
+            self.diagnostics(check_model=True)
+    def diagnostics(self,check_model=False):
         def work():
-            out=[]
-            def check(name,fn):
-                try: out.append((name,"PASS",str(fn())[:180]))
-                except Exception as exc: out.append((name,"FAIL",str(exc)[:180]))
-            check("Local database",lambda: "Readable; "+str(len(self.journal.recent(5)))+" recent events")
-            def native_check():
-                if self.bridge.api is None: raise BridgeError(self.bridge.import_error or "MT5 library unavailable")
-                return str(self.bridge.api.__version__)
-            check("MT5 native library",native_check)
-            check("MT5 account",lambda: self.bridge.snapshot()["server"])
-            check("Market data",lambda: str(self.bridge.market()["symbol"])+" active quotes")
-            check("Deal history",lambda: str(self.bridge.daily_pnl()))
             c=self.settings.snapshot()
-            def ai_check():
-                if not c["openrouter_key"]: raise ValueError("Key not set")
-                result=request_json("https://openrouter.ai/api/v1/key",headers={"Authorization":"Bearer "+c["openrouter_key"]},timeout=12)
-                if "data" not in result: raise ValueError("Unexpected response")
-                return "API key accepted (model inference not tested)"
-            check("OpenRouter",ai_check)
             def tg_check():
-                if not c["telegram_token"]: raise ValueError("Token not set")
+                if not c["telegram_token"]: raise ValueError("توكن تيليغرام غير مضبوط")
                 try: result=request_json("https://api.telegram.org/bot"+c["telegram_token"]+"/getMe",timeout=10)
                 except Exception as exc: raise ValueError("Telegram request failed: "+str(getattr(exc,"code",type(exc).__name__))) from None
-                if not result.get("ok"): raise ValueError("Token rejected")
+                if not result.get("ok") or not result.get("result",{}).get("is_bot"): raise ValueError("Token rejected")
                 return "Token accepted; polling: "+self.telegram.state
-            check("Telegram",tg_check)
-            from risk_manager import risk_config_valid
-            check("Risk configuration",lambda: "Configured" if risk_config_valid(c) else (_ for _ in ()).throw(ValueError("Risk limits not set")))
-            return out
+            return system_report(self.controller,check_model=check_model,telegram_check=tg_check)
         def complete(rows):
             if self.page!="Diagnostics": return
             self.diag.configure(state="normal"); self.diag.delete("1.0","end")
-            for name,state,detail in rows:
-                self.diag.insert("end",f"[{state}] {name}\n       {detail}\n\n")
-            self.diag.configure(state="disabled"); self.toast("Diagnostics complete. No trades placed.",GREEN)
+            self.diag.insert("end",report_text(rows))
+            self.diag.configure(state="disabled")
+            failures=sum(state=="FAIL" for _,state,_ in rows)
+            self.toast(f"اكتمل الفحص؛ أخطاء: {failures}. لم يُرسل أمر تداول.",RED if failures else GREEN)
         self.task("Checking system…",work,complete)
     def view_activity(self):
         x=self.box(self.body,"Local event journal"); x.pack(fill="both",expand=True)

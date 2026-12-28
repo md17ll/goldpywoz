@@ -1,4 +1,4 @@
-# Gold AI Bridge — 1.0.1 (Windows / Exness Standard)
+# Gold AI Bridge — 1.0.2 (Windows / Exness Standard)
 
 نسخة محلية على Windows x64 لربط بوت الذهب الحالي بمنصة MetaTrader 5. لا تحتاج إلى VPS أو MetaApi أو منفذ شبكة مفتوح. هذه نسخة تجربة تكامل: **التنفيذ على حساب Demo فقط، والحساب الحقيقي للقراءة فقط**. لا توجد ضمانات ربح أو حماية مطلقة من الخسارة.
 
@@ -46,10 +46,18 @@ python -m unittest discover -s tests -v
 
 ## برنامج التثبيت الرسمي للمشروع
 
-من GitHub Actions نزّل Gold-AI-Bridge-Setup-1.0.1.exe ثم ثبّته على Windows 10/11 x64. 
+من GitHub Actions نزّل Gold-AI-Bridge-Setup-1.0.2.exe ثم ثبّته على Windows 10/11 x64. 
 يُثبّت البرنامج للمستخدم الحالي دون صلاحيات المدير، ويتيح اختصار سطح المكتب والتشغيل مع تسجيل الدخول إلى ويندوز (اختياري).
 يستخدم مثبت Inno Setup معرف تطبيق ثابتاً للتحديث فوق التثبيت السابق. بيانات %LOCALAPPDATA%\GoldAIBridge لا يحذفها المثبت أو برنامج إلغاء التثبيت.
 أغلق البرنامج يدوياً قبل التحديث أو إلغاء التثبيت؛ لا تغلق المنصة أو صفقاتك تلقائياً. بدء البرنامج مع Windows لا يفعّل التداول من تلقاء نفسه.
 
 ### 1.0.1
 إصلاح تجميع مكتبة MetaTrader5 وNumPy داخل المثبت. يختبر مسار CI تحميل المكتبات من EXE المثبت نفسه بدون حساب أو إرسال صفقات. لا يحتاج المستخدم إلى تثبيت Python.
+
+
+### 1.0.2
+- Telegram uses one editable owner-only private panel, persisted in local SQLite; every submenu has navigation back. Trade alerts remain separate. Use /start once after upgrading.
+- OpenRouter key status, credit usage, provider/HTTP diagnostics and explicit model inference test; no credentials printed. The full health check does not generate an inference.
+- Automatic Demo trading stops on AI failure and skips inference for an existing gold order/position, excessive spread or stale quotes. Same completed M1 candle is analyzed automatically at most once per process.
+- Strategy/model/settings changes stop automatic trading. Remote Demo start is opt-in on Windows and confirmed in Telegram. Real accounts remain read-only.
+- External provider restrictions cannot be bypassed by this update. No live-broker execution was tested. The strategy lab reviews recent candle data; it is not a historical backtester.

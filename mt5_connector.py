@@ -116,6 +116,26 @@ class GoldMT5Connector:
             pnl=sum(float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0)) for d in own)
             exits=sum(1 for d in own if d.entry in (self.api.DEAL_ENTRY_OUT,self.api.DEAL_ENTRY_INOUT,self.api.DEAL_ENTRY_OUT_BY))
             return {"net":pnl,"closed_deals":exits}
+    def auto_gate(self, config):
+        """Check execution eligibility before spending credits on automatic analysis."""
+        with self.lock:
+            a,t=self._account()
+            if a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO or a.currency!="USD" or not self.snapshot()["trade_allowed"]:
+                raise BridgeError("Demo USD account and Algo Trading required.")
+            if not risk_config_valid(config): raise BridgeError("Invalid risk configuration.")
+            pnl=self.daily_pnl()["net"]
+            if pnl<=-config["max_daily_loss"]: raise BridgeError("Daily loss threshold reached.")
+            target=config.get("daily_profit_limit",0)
+            if positive(target) and pnl>=target: raise BridgeError("Daily profit threshold reached.")
+            positions=self.api.positions_get(symbol=SYMBOL)
+            orders=self.api.orders_get(symbol=SYMBOL)
+            if positions is None or orders is None: raise BridgeError("Position/order state unavailable.")
+            if positions or orders: return "صفقة أو أمر ذهب موجود؛ لا طلب AI جديد."
+            tick=self.api.symbol_info_tick(SYMBOL)
+            if not tick or not positive(tick.bid) or not positive(tick.ask) or tick.ask<tick.bid or not 0<=time.time()-tick.time<=30:
+                return "لا يوجد سعر حديث صالح؛ انتظار السوق."
+            if tick.ask-tick.bid>config["max_spread"]: return "السبريد يتجاوز الحد؛ لا طلب AI جديد."
+            return ""
     def execute_demo(self, action, market, config, journal, allowed=lambda: True):
         """One demo-only order; validate independently, never retry uncertain execution."""
         with self.lock:

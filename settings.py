@@ -8,7 +8,7 @@ ROOT.mkdir(parents=True, exist_ok=True)
 DEFAULTS = {"owner_id": "", "telegram_token": "", "openrouter_key": "",
             "model": "openrouter/auto", "school": "ICT", "terminal_path": "",
             "risk_budget": 0.0, "max_daily_loss": 0.0, "daily_profit_limit": 0.0,
-            "max_lot": 0.01, "max_spread": 0.5, "interval": 60}
+            "remote_demo_enabled": False, "max_lot": 0.01, "max_spread": 0.5, "interval": 60}
 SECRET_KEYS = {"telegram_token", "openrouter_key"}
 
 class Blob(ctypes.Structure):
