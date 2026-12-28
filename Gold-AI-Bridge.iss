@@ -1,5 +1,5 @@
 #define AppName "Gold AI Bridge"
-#define AppVersion "1.0.2"
+#define AppVersion "2.0.0"
 #define AppExe "Gold-AI-Bridge.exe"
 [Setup]
 AppId={{8EC7E5CB-89AA-4C8A-A25A-BEA7D006FCDB}
@@ -19,7 +19,7 @@ WizardStyle=modern
 SetupIconFile=assets\gold-ai.ico
 UninstallDisplayIcon={app}\{#AppExe}
 OutputDir=installer-output
-OutputBaseFilename=Gold-AI-Bridge-Setup-1.0.2
+OutputBaseFilename=Gold-AI-Bridge-Setup-2.0.0
 Compression=lzma2
 SolidCompression=yes
 AppMutex=Local\GoldAIBridgeDesktop

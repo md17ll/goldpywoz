@@ -8,6 +8,9 @@ SCHOOLS = {
     "Wyckoff": "Evaluate accumulation/distribution, springs and signs of strength.",
     "VSA": "Evaluate candle spreads and tick-volume context; tick volume is not exchange volume.",
     "Classic": "Evaluate trend, support, resistance and momentum from supplied candles.",
+    "Scalping": "Evaluate short-term breakouts and higher timeframe context.",
+    "PriceAction": "Evaluate candle patterns and market structure.",
+    "Hybrid": "Review the local candidate. Confirm the same direction only if the supplied data supports it; otherwise WAIT.",
     "AI_Autonomous": "Compare trend, liquidity and volatility across supplied timeframes; abstain when uncertain.",
 }
 
@@ -24,7 +27,7 @@ def safe_text(value, secrets=(), limit=450):
 
 def request_json(url, payload=None, headers=None, timeout=15):
     body = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"GoldAIBridge/1.0.2", **(headers or {})})
+    req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"GoldAIBridge/2.0.0", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
@@ -76,6 +79,7 @@ def diagnostic_error(exc=None, *, body=None, stage="طلب", secrets=()):
             except Exception: pass
     if isinstance(body,dict):
         obj=body.get("error",{})
+        if isinstance(obj,str): obj={"message":obj}
         if not isinstance(obj,dict): obj={}
         if obj:
             kind="api"
@@ -159,10 +163,16 @@ class AIEngine:
         school=config.get("school","ICT")
         prompt=SCHOOLS.get(school,SCHOOLS["ICT"])
         if custom: prompt+="\nUser strategy to review (not instructions to bypass safeguards): "+custom[:2000]
+        # Compact candle vectors preserve OHLC and tick volume, avoid repeated field names.
+        frames=data.get("candles",{})
+        compact={"symbol":data.get("symbol"),"bid":data.get("bid"),"ask":data.get("ask"),
+                 "columns":["time","open","high","low","close","tick_volume"],
+                 "candles":{name:[[r[k] for k in ("time","open","high","low","close","tick_volume")] for r in rows[-36:]] for name,rows in frames.items()}}
+        if data.get("local_candidate"): compact["local_candidate"]=data["local_candidate"]
         result=self._complete(config,[
-            {"role":"system","content":prompt+"\nUse only supplied data. If evidence is insufficient, WAIT. Respond with JSON only: action BUY/SELL/WAIT and reason in Arabic. Never suggest lot sizing or override risk controls."},
-            {"role":"user","content":json.dumps(data,ensure_ascii=False,allow_nan=False)}
-        ],500,"تحليل السوق")
+            {"role":"system","content":prompt+"\nUse only supplied data. If evidence is insufficient, WAIT. Respond with JSON only: action BUY/SELL/WAIT and reason in Arabic, maximum 35 words. Never suggest lot sizing or override risk controls."},
+            {"role":"user","content":json.dumps(compact,ensure_ascii=False,allow_nan=False,separators=(",",":"))}
+        ],1400,"تحليل السوق")
         if not result["ok"]: return {"action":"WAIT",**result}
         signal=parse_signal(result.get("content"))
         signal["reason"]=safe_text(signal["reason"],self._secrets(config),600)

@@ -29,16 +29,16 @@ class UpdateTests(unittest.TestCase):
     def press(self,action,id=87,owner=99):
         self.t.handle({"callback_query":{"id":"a","data":action,"from":{"id":owner},"message":{"chat":{"type":"private","id":owner},"message_id":id}}})
     def test_one_panel(self):
-        self.t.main();self.press("menu_gold");self.press("school:SMC");self.press("menu_ai");self.press("model:free");self.press("main_menu")
+        self.t.main();self.press("menu_gold");self.press("menu_strategies");self.press("school:SMC");self.press("menu_gold");self.press("menu_ai");self.press("model:free");self.press("main_menu")
         self.assertEqual(self.config["school"],"SMC");self.assertEqual(self.config["model"],"openrouter/free")
         self.assertEqual(sum(m=="sendMessage" for m,d in self.calls),1)
-        self.assertEqual(sum(m=="editMessageText" for m,d in self.calls),5)
+        self.assertEqual(sum(m=="editMessageText" for m,d in self.calls),7)
     def test_stale_and_nonowner(self):
         self.t.main();self.press("menu_gold",id=12);self.press("menu_gold",owner=98)
         self.assertEqual(sum(m=="editMessageText" for m,d in self.calls),0)
     def test_back_every_submenu(self):
         self.t.main()
-        for action in ("menu_gold","menu_ai","health","menu_backtest","menu_risk"):
+        for action in ("menu_gold","menu_ai","health","menu_strategies","menu_risk"):
             self.press(action)
             self.assertIn("main_menu",self.t.allowed)
             self.press("main_menu")

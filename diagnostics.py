@@ -1,6 +1,7 @@
 """Shared on-demand diagnostics for Telegram and the desktop. No order placement."""
 from ai_engine import safe_text
 from risk_manager import risk_config_valid
+from strategies import CATALOG,requires_ai
 
 def key_summary(result):
     if not result.get("ok"): return result.get("reason","فشل فحص المفتاح")
@@ -47,8 +48,10 @@ def system_report(controller,telegram_state=None,check_key=True,check_model=Fals
     add("إدارة المخاطر","PASS" if risk_config_valid(cfg) else "WARN","مضبوطة" if risk_config_valid(cfg) else "تحتاج ضبط الحدود قبل بدء التداول")
     enabled,signal=controller.status()
     add("التداول","WARN" if enabled else "PASS","Demo نشط" if enabled else "متوقف؛ لا يوجد تنفيذ آلي")
+    school=cfg.get("school","ICT")
+    add("محرك الاستراتيجية","PASS" if school in CATALOG else "FAIL",CATALOG.get(school,("غير معروفة","",""))[0])
     if check_key:
-        result=controller.ai.key_status(cfg); add("مفتاح OpenRouter","PASS" if result.get("ok") else "FAIL",key_summary(result))
+        result=controller.ai.key_status(cfg); add("مفتاح OpenRouter","PASS" if result.get("ok") else "FAIL" if requires_ai(school) else "WARN",key_summary(result))
     if check_model:
         result=controller.ai.test_model(cfg); add("اختبار النموذج","PASS" if result.get("ok") else "FAIL",model_summary(result))
     return rows

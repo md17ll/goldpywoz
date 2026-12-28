@@ -32,6 +32,15 @@ jobs:
           if (!(Test-Path $report)) { throw "Frozen program did not produce its report: $($p.ExitCode)" }
           Get-Content $report
           if ($p.ExitCode -ne 0 -or !(Get-Content $report -Raw | ConvertFrom-Json).ok) { throw 'Frozen native library import failed' }
+      - name: Test all frozen desktop pages and Windows encryption
+        shell: pwsh
+        run: |
+          $report = Join-Path $PWD 'ui-check.json'
+          $exe = Join-Path $PWD 'dist\Gold-AI-Bridge\Gold-AI-Bridge.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList @('--ui-test', ('"' + $report + '"')) -Wait -PassThru
+          if (!(Test-Path $report)) { throw "Desktop UI did not produce its report" }
+          Get-Content $report
+          if ($p.ExitCode -ne 0 -or !(Get-Content $report -Raw | ConvertFrom-Json).ok) { throw 'Desktop navigation or Windows encryption failed' }
       - name: Build Windows installer
         shell: pwsh
         run: |
@@ -46,7 +55,7 @@ jobs:
       - name: Test silent installation, update and uninstall
         shell: pwsh
         run: |
-          $setup = Join-Path $PWD 'installer-output\Gold-AI-Bridge-Setup-1.0.2.exe'
+          $setup = Join-Path $PWD 'installer-output\Gold-AI-Bridge-Setup-2.0.0.exe'
           $install = Join-Path $env:LOCALAPPDATA 'Programs\Gold AI Bridge'
           $data = Join-Path $env:LOCALAPPDATA 'GoldAIBridge'
           New-Item -ItemType Directory -Force -Path $data | Out-Null
@@ -75,8 +84,8 @@ jobs:
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: Gold-AI-Bridge-Setup-1.0.2
-          path: installer-output/Gold-AI-Bridge-Setup-1.0.2.exe
+          name: Gold-AI-Bridge-Setup-2.0.0
+          path: installer-output/Gold-AI-Bridge-Setup-2.0.0.exe
           if-no-files-found: error
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4

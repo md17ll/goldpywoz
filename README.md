@@ -1,4 +1,4 @@
-# Gold AI Bridge — 1.0.2 (Windows / Exness Standard)
+# Gold AI Bridge — 2.0.0 (Windows / Exness Standard)
 
 نسخة محلية على Windows x64 لربط بوت الذهب الحالي بمنصة MetaTrader 5. لا تحتاج إلى VPS أو MetaApi أو منفذ شبكة مفتوح. هذه نسخة تجربة تكامل: **التنفيذ على حساب Demo فقط، والحساب الحقيقي للقراءة فقط**. لا توجد ضمانات ربح أو حماية مطلقة من الخسارة.
 
@@ -46,7 +46,7 @@ python -m unittest discover -s tests -v
 
 ## برنامج التثبيت الرسمي للمشروع
 
-من GitHub Actions نزّل Gold-AI-Bridge-Setup-1.0.2.exe ثم ثبّته على Windows 10/11 x64. 
+من GitHub Actions نزّل Gold-AI-Bridge-Setup-2.0.0.exe ثم ثبّته على Windows 10/11 x64. 
 يُثبّت البرنامج للمستخدم الحالي دون صلاحيات المدير، ويتيح اختصار سطح المكتب والتشغيل مع تسجيل الدخول إلى ويندوز (اختياري).
 يستخدم مثبت Inno Setup معرف تطبيق ثابتاً للتحديث فوق التثبيت السابق. بيانات %LOCALAPPDATA%\GoldAIBridge لا يحذفها المثبت أو برنامج إلغاء التثبيت.
 أغلق البرنامج يدوياً قبل التحديث أو إلغاء التثبيت؛ لا تغلق المنصة أو صفقاتك تلقائياً. بدء البرنامج مع Windows لا يفعّل التداول من تلقاء نفسه.
@@ -61,3 +61,12 @@ python -m unittest discover -s tests -v
 - Automatic Demo trading stops on AI failure and skips inference for an existing gold order/position, excessive spread or stale quotes. Same completed M1 candle is analyzed automatically at most once per process.
 - Strategy/model/settings changes stop automatic trading. Remote Demo start is opt-in on Windows and confirmed in Telegram. Real accounts remain read-only.
 - External provider restrictions cannot be bypassed by this update. No live-broker execution was tested. The strategy lab reviews recent candle data; it is not a historical backtester.
+
+### 2.0.0 — Trading Terminal (Demo)
+- Windows is the main control center. Telegram edits one private panel for the same controller and settings; no Railway or duplicate worker.
+- Seven deterministic closed-candle rule prototypes: ICT-inspired sweep, SMC-inspired break, Wyckoff-inspired sweep/volume, VSA-inspired candle spread/tick volume, EMA cross, short breakout, engulfing. These are deliberately simplified interpretations, not proprietary or complete trading systems.
+- AI Trade selects from supplied closed candles; Hybrid requires at least two agreeing local rules, no opposed rule, and AI confirmation. Local modes do not require or spend OpenRouter credits. No strategy is validated for profitability.
+- The compact AI request has a 1,400-token output cap; no automatic retries on errors and no execution for incomplete output.
+- Added real MT5 chart, positions and seven-day exits, optional daily entry count limit and 60-second default cooldown. Risk inputs must still be set explicitly; existing limits and encrypted settings are kept. Real account stays read-only. Only one gold position/order at a time; stop prevents new orders, emergency closes only own Demo positions. Broker gaps/slippage can exceed configured risk.
+- No manual analysis button in the main UI. Trading must be consciously started; it never auto-starts after restart.
+- CI tests native MT5 import, frozen Tk page navigation and DPAPI, installer/reinstall and persistence; live broker execution remains to be verified on a user Demo account.

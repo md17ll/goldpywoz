@@ -9,6 +9,19 @@ class Journal:
             self.db.execute("CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER, level TEXT, message TEXT)")
             self.db.execute("CREATE TABLE IF NOT EXISTS attempts (account TEXT, bar INTEGER, PRIMARY KEY(account,bar))")
             self.db.execute("CREATE TABLE IF NOT EXISTS ui_panel (identity TEXT PRIMARY KEY, message_id INTEGER NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS exit_monitor (account TEXT PRIMARY KEY)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS seen_exits (account TEXT, deal INTEGER, PRIMARY KEY(account,deal))")
+    def new_exits(self,account,exits):
+        """First read is a silent baseline. Subsequent broker exit deals notify once."""
+        with self.lock,self.db:
+            initialized=self.db.execute("INSERT OR IGNORE INTO exit_monitor VALUES (?)",(str(account),)).rowcount==0
+            new=[]
+            for deal in exits:
+                ticket=deal.get("ticket",0)
+                if ticket<=0:continue
+                inserted=self.db.execute("INSERT OR IGNORE INTO seen_exits VALUES (?,?)",(str(account),int(ticket))).rowcount==1
+                if initialized and inserted:new.append(deal)
+            return new
     def get_panel(self, identity):
         with self.lock:
             row=self.db.execute("SELECT message_id FROM ui_panel WHERE identity=?", (identity,)).fetchone()

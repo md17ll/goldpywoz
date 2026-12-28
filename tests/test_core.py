@@ -40,7 +40,7 @@ class FakeMT5:
         now=int(time.time())//60*60
         return [dict(time=now-(count-i)*tf*60,open=2000,high=2001,low=1999,close=2000,tick_volume=10) for i in range(count)]
 
-CONFIG={"risk_budget":10.0,"max_daily_loss":40.0,"daily_profit_limit":0.0,"max_lot":.01,"max_spread":.5,"openrouter_key":"test"}
+CONFIG={"school":"AI_Autonomous","risk_budget":10.0,"max_daily_loss":40.0,"daily_profit_limit":0.0,"max_lot":.01,"max_spread":.5,"openrouter_key":"test"}
 
 class Core(unittest.TestCase):
     def setUp(self):

@@ -11,6 +11,8 @@ def risk_config_valid(c):
     if not all(type(c.get(k)) in (int,float) and positive(c[k]) for k in required): return False
     target=c.get("daily_profit_limit",0)
     interval=c.get("interval",60)
+    count=c.get("max_daily_trades",0); cooldown=c.get("cooldown_seconds",60)
+    if type(count) is not int or not 0<=count<=1000 or type(cooldown) is not int or not 0<=cooldown<=3600: return False
     return (c["risk_budget"]<=c["max_daily_loss"] and type(target) in (int,float) and math.isfinite(target) and target>=0 and type(interval) in (int,float) and 30<=interval<=3600)
 
 def floor_volume(value, step):
