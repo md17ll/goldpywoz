@@ -416,24 +416,26 @@ class Terminal(W.QMainWindow):
             f.setVisible(visible)
             if visible:self.school_grid.removeWidget(f);self.school_grid.addWidget(f,i//3,i%3);i+=1
     def page_positions(self):
-        w=W.QWidget();l=vl(w,0,10);f,fl=self.card("المراكز المفتوحة للبرنامج","لا يدير البرنامج الصفقات الخارجية.")
+        w=W.QWidget();l=vl(w,9,10);f,fl=self.card("المراكز المفتوحة للبرنامج","لا يدير البرنامج الصفقات الخارجية.")
         pf=hl();self.pos_side=self.combo(SIDES);self.pos_result=self.combo(RESULTS);self.pos_search=self.search("رقم المركز")
         for a in (self.pos_side,self.pos_result,self.pos_search):pf.addWidget(a)
         fl.addLayout(pf);self.pos_table=table(["رقم المركز","الاتجاه","Lot","الدخول","SL","TP","الربح"]);fl.addWidget(self.pos_table,1)
         self.controls(fl,[("إغلاق المركز المحدد",self.close_one,"danger"),("تحديث",self.force_poll,"secondary"),("إغلاق طارئ",self.emergency,"danger")]);l.addWidget(f,1)
-        h,hs=self.card("سجل الإغلاقات","عمليات الوسيط؛ صافي الإغلاق لا يشمل بالضرورة تكلفة الدخول.")
+        hist=W.QWidget();hist_layout=vl(hist,9,10);h,hs=self.card("سجل الإغلاقات","عمليات الوسيط؛ صافي الإغلاق لا يشمل بالضرورة تكلفة الدخول.")
         hf=hl();self.history_period=self.period_controls(hf,"7",self.history_changed);self.history_side=self.combo(SIDES);self.history_result=self.combo(RESULTS);hf.addWidget(self.history_side);hf.addWidget(self.history_result);hs.addLayout(hf)
         hf2=hl();self.history_school=self.combo([("كل الاستراتيجيات","all"),("غير معروفة","unknown"),("يدوي","Manual")]+[(v[0],k) for k,v in CATALOG.items()]);self.history_search=self.search("رقم العملية / المركز");hf2.addWidget(self.history_school);hf2.addWidget(self.history_search,1);hf2.addWidget(button("تحديث السجل",self.history_changed));hs.addLayout(hf2)
         self.history_note=label("اختر الفترة؛ سجل UTC","muted");hs.addWidget(self.history_note)
-        self.exit_table=table(["رقم العملية","UTC","الاتجاه","الاستراتيجية","Lot","السعر","صافي الإغلاق"]);hs.addWidget(self.exit_table,1);l.addWidget(h,1)
+        self.exit_table=table(["رقم العملية","UTC","الاتجاه","الاستراتيجية","Lot","السعر","صافي الإغلاق"]);hs.addWidget(self.exit_table,1);hist_layout.addWidget(h,1)
         for combo in (self.pos_side,self.pos_result,self.history_side,self.history_result,self.history_school):combo.currentIndexChanged.connect(lambda _:self.render())
         for e in (self.pos_search,self.history_search):e.textChanged.connect(lambda _:self.render())
-        return w
+        self.position_tabs=self.tabbed([("المراكز المفتوحة",w),("سجل الإغلاقات",hist)])
+        self.position_tabs.currentChanged.connect(lambda _:self.queue_history() if not self.testing else None)
+        return self.position_tabs
     def history_changed(self,*_):
         self.history_at=0;self.history_key=None;self.history_rows=[];self.render()
         if not self.testing:self.queue_history()
     def queue_history(self):
-        if self.history_loading or self.closing or self.busy or self.page!="Positions" or not self.verified():return
+        if self.history_loading or self.closing or self.busy or self.page!="Positions" or self.position_tabs.currentIndex()!=1 or not self.verified():return
         try:
             a,b=self.period_bounds(self.history_period)
             if a>b:raise ValueError("الفترة لا تشمل تاريخاً متاحاً")
@@ -1043,7 +1045,11 @@ def ui_test(path,app):
                             window.history_rows=[{"ticket":23,"position":234,"side":"BUY","school":"Reversal","time":now,"volume":.01,"price":3589,"profit":.75},{"ticket":24,"position":235,"side":"SELL","school":"Scalping","time":now,"volume":.01,"price":3589,"profit":-1.25}]
                             window.history_result.setCurrentIndex(window.history_result.findData("loss"));assert window.exit_table.rowCount()==1 and window.exit_table.item(0,0).text()=="24"
                             window.history_result.setCurrentIndex(0)
+                            window.position_tabs.setCurrentIndex(0);app.processEvents();assert window.pos_table.height()>210
                             if size[0]==1366:window.grab().save(str(preview/f"{mode.lower()}-positions.png"))
+                            window.position_tabs.setCurrentIndex(1);app.processEvents();assert window.exit_table.height()>210
+                            if size[0]==1366:window.grab().save(str(preview/f"{mode.lower()}-history.png"))
+                            window.position_tabs.setCurrentIndex(0)
                         elif size[0]==1366 and page in ("Strategies","Risk","Account","Analytics"):
                             if page=="Strategies":
                                 window.school_filter.setCurrentIndex(window.school_filter.findData("ai"));assert not window.school_cards["LocalAuto"].isVisible() and window.school_cards["SmartAuto"].isVisible()
