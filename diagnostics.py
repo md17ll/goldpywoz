@@ -35,9 +35,9 @@ def system_report(controller,telegram_state=None,check_key=True,check_model=Fals
     else: add("مكتبة MT5","FAIL",bridge.import_error or "غير محملة")
     try:
         s=bridge.snapshot()
-        add("اتصال Exness","PASS",s["server"]+" | "+("Demo" if s["demo"] else "Live (قراءة فقط)"))
-        add("إذن التداول الآلي","PASS" if s["trade_allowed"] and s["demo"] else "WARN",
-            "مسموح على Demo" if s["trade_allowed"] and s["demo"] else "غير جاهز لتنفيذ Demo — لا تنفذ صفقات")
+        add("اتصال Exness","PASS",s["server"]+" | "+("Demo" if s["demo"] else "LIVE · "+("مفعّل" if bridge.permit else "مقفل")))
+        add("إذن التداول الآلي","PASS" if s["trade_allowed"] and (s["demo"] or bridge.permit) else "WARN",
+            "مسموح · "+controller.mode() if s["trade_allowed"] and (s["demo"] or bridge.permit) else "غير جاهز للتنفيذ — لا تنفذ صفقات")
     except Exception as exc:
         add("اتصال Exness","FAIL",str(exc));add("إذن التداول الآلي","WARN","لم يتحقق الاتصال")
     check("الأسعار والشموع",lambda: bridge.market()["symbol"]+" | M1 · M5 · M15 · H1")
@@ -47,7 +47,7 @@ def system_report(controller,telegram_state=None,check_key=True,check_model=Fals
     elif telegram_state: add("Telegram","PASS" if telegram_state=="متصل" else "WARN",telegram_state)
     add("إدارة المخاطر","PASS" if risk_config_valid(cfg) else "WARN","مضبوطة" if risk_config_valid(cfg) else "تحتاج ضبط الحدود قبل بدء التداول")
     enabled,signal=controller.status()
-    add("التداول","WARN" if enabled else "PASS","Demo نشط" if enabled else "متوقف؛ لا يوجد تنفيذ آلي")
+    add("التداول","WARN" if enabled else "PASS",controller.mode()+" نشط" if enabled else "متوقف؛ لا يوجد تنفيذ آلي")
     school=cfg.get("school","ICT")
     add("محرك الاستراتيجية","PASS" if school in CATALOG else "FAIL",CATALOG.get(school,("غير معروفة","",""))[0])
     from market_guard import entry_guard

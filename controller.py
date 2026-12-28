@@ -22,7 +22,7 @@ class Controller:
         self.execution_lock=threading.Lock()
         self.stop_requested=threading.Event()
         self.stop_requested.set()
-        self.enabled=False
+        self.enabled=False;self.state_reason="بانتظار التشغيل";self.bound=""
         self.generation=0
         self.last_auto_bar=None
         self.last={"action":"WAIT","reason":"المحرك متوقف حتى يتم تشغيل Demo","ok":False}
@@ -31,6 +31,13 @@ class Controller:
     def status(self):
         with self.lock:
             return self.enabled and not self.stop_requested.is_set(),self.last.copy()
+    def mode(self):
+        return "LIVE" if getattr(self.bridge,"live",False) else "Demo"
+    def remember(self,on):
+        cfg=self.settings.snapshot()
+        if hasattr(self.settings,"select"):
+            value=self.bound if on and cfg.get("restore_demo") and self.mode()=="Demo" else ""
+            if cfg.get("resume_id")!=value:self.settings.save({"resume_id":value})
     def configure(self,updates):
         with self.config_lock:
             self.set_enabled(False)
@@ -39,7 +46,7 @@ class Controller:
     def set_enabled(self, enabled, remote=False):
         if enabled:
             with self.config_lock:
-                if remote and not self.settings.snapshot().get("remote_demo_enabled"): raise BridgeError("التشغيل عن بُعد غير مفعّل.")
+                if remote and (self.mode()=="LIVE" or not self.settings.snapshot().get("remote_demo_enabled")): raise BridgeError("التشغيل عن بُعد غير مفعّل.")
                 with self.paper_lock:
                     if self.paper.active or self.paper.position:raise BridgeError("أوقف وأغلق المحاكاة أولاً.")
                 return self._set_enabled(True)
@@ -51,7 +58,9 @@ class Controller:
             from risk_manager import risk_config_valid
             # Never acquire MT5 locks while holding the controller lock.
             a=self.bridge.snapshot()
-            if not a["demo"] or a["currency"]!="USD" or not a["trade_allowed"]: raise BridgeError("Only connected USD Demo accounts with Algo Trading enabled can start.")
+            if self.journal.pending_send(self.bridge.account_key()):raise BridgeError("أمر غير مؤكد. راجع MT5 ثم قسم حساباتي.")
+            if not a["demo"] and getattr(self.bridge,"permit",None)!=a.get("identity","locked"):raise BridgeError("يلزم تفعيل الحساب الحقيقي من ويندوز")
+            if a["currency"]!="USD" or not a["trade_allowed"]:raise BridgeError("تحقق من عملة USD وإذن التداول الآلي")
             c=self.settings.snapshot()
             if not risk_config_valid(c): raise BridgeError("اضبط حدود المخاطر أولاً.")
             school=c.get("school","ICT")
@@ -60,12 +69,18 @@ class Controller:
         with self.lock:
             if enabled and initial!=self.generation: raise BridgeError("Trading start cancelled; retry explicitly.")
             self.enabled=bool(enabled)
-            if enabled: self.stop_requested.clear();self.soft_failures=0
+            if enabled:
+                self.bound=a.get("identity","");self.stop_requested.clear();self.soft_failures=0
+                self.state_reason="يراقب السوق";self.last_auto_bar=None
+                self.last={"action":"WAIT","reason":"بانتظار الفحص","ok":True}
+            else:self.state_reason="تم إيقاف الدخول"
             self.generation+=1
-        self.journal.add("INFO","Demo trading enabled" if enabled else "Trading stopped")
+        self.remember(enabled)
+        self.journal.add("INFO",self.mode()+" trading enabled" if enabled else "Trading stopped")
         self.wake.set()
     def pause(self, reason):
         self.set_enabled(False)
+        self.state_reason=reason
         self.journal.add("WARN",reason)
         try: self.notify(reason)
         except Exception: pass
@@ -77,14 +92,21 @@ class Controller:
                 if automatic and (not self.enabled or self.stop_requested.is_set()): return self.last.copy()
             c=self.settings.snapshot()
             if automatic:
+                if self.bound and self.bound!=self.bridge.identity:
+                    self.pause("تغير الحساب");return self.last.copy()
                 try: blocked=self.bridge.auto_gate(c)
                 except BridgeError as exc:
                     result={"action":"WAIT","reason":str(exc),"ok":False}
                     with self.lock:
                         if generation!=self.generation:return self.last.copy()
                         self.last=result
-                    self.pause(str(exc))
+                    if getattr(self.bridge,"recovery",None) and not self.bridge.connected:
+                        self.state_reason="استعادة الاتصال بالحساب نفسه"
+                    elif "threshold reached" in str(exc) or "guard reached" in str(exc):
+                        self.state_reason="حماية الحساب · "+str(exc)
+                    else:self.pause(str(exc))
                     return result
+                self.state_reason="يراقب السوق"
                 if blocked:
                     signal={"action":"WAIT","reason":blocked,"ok":False}
                     with self.lock: self.last=signal
@@ -107,7 +129,7 @@ class Controller:
                     if generation!=self.generation or self.stop_requested.is_set(): return self.last.copy()
                     if self.last_auto_bar==key: return self.last.copy()
                     self.last_auto_bar=key
-            signal=self.ai.analyze(market,c,custom) if custom else self.strategy.decide(market,c,self.journal.scores(self.bridge.expected_login))
+            signal=self.ai.analyze(market,c,custom) if custom else self.strategy.decide(market,c,self.journal.scores(self.bridge.account_key()))
             with self.lock:
                 if automatic and generation!=self.generation:return self.last.copy()
                 self.last=signal
@@ -118,7 +140,9 @@ class Controller:
                 with self.lock: still_current=generation==self.generation and not self.stop_requested.is_set()
                 if still_current:
                     self.soft_failures+=1
-                    if signal.get("kind")=="incomplete" and self.soft_failures<3:
+                    if signal.get("code") in (408,429,500,502,503,504) or signal.get("kind") in ("network","local_budget"):
+                        self.state_reason="بانتظار عودة خدمة الذكاء · "+signal["reason"][:110]
+                    elif signal.get("kind")=="incomplete" and self.soft_failures<3:
                         self.journal.add("WARN","AI truncated; skipped this candle. No immediate retry.")
                     else:self.pause("تم إيقاف التداول الآلي بعد خطأ في محرك القرار؛ افحص النظام ثم أعد التشغيل. "+signal["reason"])
             elif signal.get("ok"):self.soft_failures=0
@@ -131,13 +155,13 @@ class Controller:
                         try:
                             result=self.bridge.execute_demo(signal["action"],market,c,self.journal,allowed)
                             self.record_trade(result,signal,c)
-                            message=f"تم تنفيذ Demo: {signal['action']} #{result['order']} | {result['volume']} lot | SL {result['sl']:.2f} | TP {result['tp']:.2f} | {c.get('school','ICT')}"
+                            message=f"تم تنفيذ {self.mode()}: {signal['action']} #{result['order']} | {result['volume']} lot | SL {result['sl']:.2f} | TP {result['tp']:.2f} | {c.get('school','ICT')}"
                             self.journal.add("ORDER",message)
                         except BridgeError as exc:
                             message="Order blocked: "+str(exc)
                             self.journal.add("WARN",message)
                             if "Uncertain" in message or "not confirmed" in message:
-                                self.set_enabled(False)
+                                self.pause(message)
                         except Exception:
                             self.set_enabled(False)
                             message="Execution halted: unknown broker response; inspect MT5."
@@ -147,6 +171,14 @@ class Controller:
         finally: self.analysis_lock.release()
     def run(self):
         while not self.stop_event.is_set():
+            if not self.bridge.connected and getattr(self.bridge,"recovery",None):
+                try:
+                    if self.bridge.recover():
+                        self.journal.add("INFO","استعيد الاتصال بالحساب نفسه")
+                        self.state_reason="يراقب السوق" if self.status()[0] else "متوقف"
+                except Exception as exc:
+                    if not self.bridge.recovery and self.status()[0]:self.pause(str(exc))
+                self.wake.wait(3);self.wake.clear();continue
             if self.status()[0]:
                 try:
                     self.analyze(automatic=True)
@@ -165,7 +197,7 @@ class Controller:
                 delay=max(5,min(3600,int(c["interval"])))
                 if c.get("school") in SCALP_MODES:delay=min(delay,5)
             except (TypeError, ValueError): delay=60
-            self.wake.wait(delay)
+            self.wake.wait(min(delay,3) if not self.bridge.connected else delay)
             self.wake.clear()
     def record_trade(self,result,signal,config):
         self.last_execution=result.copy()
@@ -185,7 +217,8 @@ class Controller:
             with self.paper_lock:
                 if self.paper.active or self.paper.position:raise BridgeError("أوقف وأغلق Paper أولاً.")
             generation=self.generation;c=self.settings.snapshot()
-            if not self.bridge.snapshot()["demo"]:raise BridgeError("الحساب الحقيقي للقراءة فقط.")
+            snap=self.bridge.snapshot()
+            if not snap["demo"] and self.bridge.permit!=snap["identity"]:raise BridgeError("الحساب الحقيقي مقفل")
             m=self.bridge.market();m["manual_lot"]=lot
             m["scalp"]=c.get("school") in SCALP_MODES
             with self.execution_lock:
@@ -193,8 +226,8 @@ class Controller:
                     with self.lock:return generation==self.generation and not self.enabled and not self.stop_event.is_set()
                 res=self.bridge.execute_demo(action,m,c,self.journal,allowed)
                 self.record_trade(res,{"school":"Manual","action":action,"reason":"تأكيد يدوي من ويندوز"},c)
-            self.journal.add("ORDER",f"Manual Demo {action} #{res['order']} | {res['volume']} lot")
-            self._alert(f"صفقة يدوية Demo {action} #{res['order']} | {res['volume']} lot")
+            self.journal.add("ORDER",f"Manual {self.mode()} {action} #{res['order']} | {res['volume']} lot")
+            self._alert(f"صفقة يدوية {self.mode()} {action} #{res['order']} | {res['volume']} lot")
             return res
     def _alert(self,message):
         def send():
@@ -205,7 +238,7 @@ class Controller:
         self.set_enabled(False)
         with self.execution_lock:
             res=self.bridge.close_demo(ticket,self.journal,self.settings.snapshot(),"manual")
-        self.journal.add("CLOSE",f"تم إرسال إغلاق Demo #{ticket} وتأكيده")
+        self.journal.add("CLOSE",f"تم إرسال إغلاق {self.mode()} #{ticket} وتأكيده")
         return res
     def start_paper(self):
         with self.config_lock:
@@ -235,7 +268,7 @@ class Controller:
         now=time.monotonic();self.monitor_status="يراقب "+str(len(positions))+" صفقة"
         if now-self.last_outcome_scan>=15:
             self.last_outcome_scan=now
-            account=str(self.bridge.expected_login)
+            account=self.bridge.account_key()
             active={p["position"] for p in positions}
             for pid in self.journal.pending_memory(account):
                 if pid not in active:
@@ -261,7 +294,7 @@ class Controller:
                 try:
                     with self.execution_lock:self.bridge.close_demo(p["ticket"],self.journal,policy,reason)
                     self.journal.add("CLOSE",f"Smart exit #{p['ticket']} | {reason} | estimate {net}")
-                    self._alert(f"إغلاق تلقائي Demo #{p['ticket']} | {reason}؛ الصافي الفعلي من سجل MT5.")
+                    self._alert(f"إغلاق تلقائي {self.mode()} #{p['ticket']} | {reason}؛ الصافي الفعلي من سجل MT5.")
                 except BridgeError as exc:
                     self.close_blocked.add(key);self.pause("إغلاق غير مؤكد/مرفوض: "+str(exc))
                 continue
@@ -298,7 +331,8 @@ class Controller:
             self.journal.add("WARN","Emergency close outcomes: "+str(outcomes))
             return outcomes
     def close(self):
-        self.set_enabled(False)
+        self.stop_requested.set()
+        with self.lock:self.enabled=False;self.generation+=1
         with self.paper_lock:self.paper.stop()
         self.stop_event.set()
         self.wake.set()

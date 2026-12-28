@@ -55,7 +55,7 @@ jobs:
       - name: Test silent installation, update and uninstall
         shell: pwsh
         run: |
-          $setup = Join-Path $PWD 'installer-output\Gold-AI-Bridge-Setup-2.1.0.exe'
+          $setup = Join-Path $PWD 'installer-output\Gold-AI-Bridge-Setup-2.2.0.exe'
           $install = Join-Path $env:LOCALAPPDATA 'Programs\Gold AI Bridge'
           $data = Join-Path $env:LOCALAPPDATA 'GoldAIBridge'
           New-Item -ItemType Directory -Force -Path $data | Out-Null
@@ -84,8 +84,8 @@ jobs:
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: Gold-AI-Bridge-Setup-2.1.0
-          path: installer-output/Gold-AI-Bridge-Setup-2.1.0.exe
+          name: Gold-AI-Bridge-Setup-2.2.0
+          path: installer-output/Gold-AI-Bridge-Setup-2.2.0.exe
           if-no-files-found: error
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4

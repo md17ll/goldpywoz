@@ -17,6 +17,10 @@ DEFAULTS = {"owner_id": "", "telegram_token": "", "openrouter_key": "",
             "ai_low_reasoning": True, "ai_strict_json": False, "fallback_model": "",
             "chart_frame": "M5", "paper_fee_usd": 0.0,
             "max_daily_ai_calls": 0, "remote_demo_enabled": False, "max_lot": 0.01, "max_spread": 0.5, "interval": 60}
+DEFAULTS.update(chart_count=48,overlay=True,chart_offset=0,days=3,spread=0.5,slippage=0.0,manual_lot=0.0,
+                auto_connect=False,auto_telegram=False,restore_demo=False,window_size="",last_page="Overview",last_profile="",profiles={},bookmarks={},resume_id="")
+GLOBAL={"profiles","last_profile","bookmarks","auto_connect","auto_telegram","terminal_path","telegram_token","openrouter_key","owner_id","window_size","last_page","resume_id"}
+LOCAL=set(DEFAULTS)-GLOBAL
 SECRET_KEYS = {"telegram_token", "openrouter_key"}
 
 class Blob(ctypes.Structure):
@@ -56,14 +60,29 @@ class Settings:
                 self.warning = "Settings could not be read; defaults loaded."
     def snapshot(self):
         with self.lock: return self.data.copy()
+    def select(self,identity,live):
+        with self.lock:
+            old=self.data["last_profile"]
+            if old==identity:return
+            profiles=dict(self.data["profiles"])
+            current={k:self.data[k] for k in LOCAL}
+            if old:profiles[old]=current
+            elif "legacy" not in profiles:profiles["legacy"]=current
+            defaults={k:DEFAULTS[k] for k in LOCAL}
+            if not live and identity not in profiles and "legacy" in profiles:defaults.update(profiles.pop("legacy"))
+            defaults.update(profiles.get(identity,{}))
+            self.save({**defaults,"profiles":profiles,"last_profile":identity,"resume_id":""})
     def save(self, updates):
         with self.lock:
             data = self.data | updates
+            if self.warning:raise RuntimeError("تعذر قراءة الإعدادات السابقة. لم نكتب فوقها. راجع ملف settings.json")
+            if data["last_profile"]:
+                data["profiles"]={**data["profiles"],data["last_profile"]:{k:data[k] for k in LOCAL}}
             disk = data.copy()
             for key in SECRET_KEYS:
                 disk[key] = base64.b64encode(_dpapi(data[key].encode())).decode() if data[key] else ""
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(disk, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.write_text(json.dumps(disk, indent=2, ensure_ascii=False,allow_nan=False), encoding="utf-8")
             os.replace(tmp, self.path)
             self.data = data

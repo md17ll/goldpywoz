@@ -188,7 +188,7 @@ class Telegram:
                 if state: self.handle_input(state,text.strip())
     def main(self):
         enabled,_=self.controller.status()
-        return self.render("👑 لوحة تحكم بوت الذهب الذكي\nExness Standard · XAUUSDm\n\nالتداول: "+("Demo نشط" if enabled else "متوقف"),MAIN)
+        return self.render("👑 لوحة تحكم بوت الذهب الذكي\nExness Standard · XAUUSDm\n\nالتداول: "+(self.controller.mode()+" نشط" if enabled else "متوقف"),MAIN)
     def gold_keys(self):
         return keyboard([[("▶ تشغيل Demo","start_confirm"),("⏹ إيقاف التداول","stop")],
                          [("⚙️ الاستراتيجيات","menu_strategies"),("🔄 تحديث","menu_gold")],
@@ -204,9 +204,9 @@ class Telegram:
     def gold(self,notice=""):
         c=self.settings.snapshot();enabled,s=self.controller.status()
         title,desc,mode=CATALOG.get(c["school"],CATALOG["ICT"])
-        text=f"👑 التداول الآلي | XAUUSDm\n\nالاستراتيجية: {title}\nالمحرك: {mode}\nالتداول: {'Demo نشط' if enabled else 'متوقف'}\n\nآخر قرار: {s['action']}\n{self._safe(s['reason'],1200)}"
+        text=f"👑 التداول الآلي | XAUUSDm\n\nالاستراتيجية: {title}\nالمحرك: {mode}\nالتداول: {self.controller.mode()+' نشط' if enabled else 'متوقف'}\n\nآخر قرار: {s['action']}\n{self._safe(s['reason'],1200)}"
         if requires_ai(c["school"]): text+="\nالنموذج: "+c["model"]
-        text+="\nمراقبة الخروج: "+self.controller.monitor_status
+        text+="\n"+self.controller.state_reason+"\nمراقبة الخروج: "+self.controller.monitor_status
         if notice: text+="\n\n"+notice
         return self.render(text,self.gold_keys())
     def ai_keys(self):
@@ -269,6 +269,11 @@ class Telegram:
                     except Exception:pass
         threading.Thread(target=job,daemon=True).start()
     def dispatch(self,action):
+        with self.controller.config_lock:
+            if self.controller.mode()=="LIVE" and action not in ("main_menu","menu_gold","menu_stats","menu_positions","menu_mt5","stop","health","health_all","menu_lab","menu_calendar","menu_strategies","menu_ai","ai_key","ai_test_confirm","ai_test"):
+                return self.render("الحساب الحقيقي · التحكم بالتنفيذ والإعدادات من ويندوز فقط.",keyboard([BACK_ROW]))
+            return self._dispatch(action)
+    def _dispatch(self,action):
         c=self.settings.snapshot()
         if action=="main_menu": self.main()
         elif action=="menu_gold": self.gold()
@@ -324,7 +329,7 @@ class Telegram:
                 s=self.controller.bridge.snapshot();p=self.controller.bridge.daily_pnl();return s,p
             def formatter(result):
                 s,p=result
-                return f"{'📊 الإحصائيات' if action=='menu_stats' else '⚙️ حساب MT5'}\n\n✅ متصل | {'Demo' if s['demo'] else 'Live (قراءة فقط)'}\nالسيرفر: {s['server']}\nالرصيد: {s['balance']:.2f} {s['currency']}\nالسيولة: {s['equity']:.2f}\nصفقات الذهب المفتوحة: {s['positions']}\nصافي صفقات البوت اليوم UTC: {p['net']:.2f}\nصفقات الإغلاق المسجلة: {p['closed_deals']}\nصلاحية Algo: {'نعم' if s['trade_allowed'] else 'لا'}"
+                return f"{'📊 الإحصائيات' if action=='menu_stats' else '⚙️ حساب MT5'}\n\n✅ متصل | {'Demo' if s['demo'] else 'LIVE · تحكم محلي'}\nالسيرفر: {s['server']}\nالرصيد: {s['balance']:.2f} {s['currency']}\nالسيولة: {s['equity']:.2f}\nصفقات الذهب المفتوحة: {s['positions']}\nصافي صفقات البوت اليوم UTC: {p['net']:.2f}\nصفقات الإغلاق المسجلة: {p['closed_deals']}\nصلاحية Algo: {'نعم' if s['trade_allowed'] else 'لا'}"
             markup=keyboard([[("🔄 تحديث",action)],BACK_ROW])
             self._long("⏳ قراءة بيانات الحساب...",keyboard([BACK_ROW]),get_info,formatter,markup)
         elif action=="menu_risk": self.risk_page()
@@ -352,6 +357,10 @@ class Telegram:
                 return "نتائج طلبات الإغلاق:\n"+"\n".join(f"{ticket}: {'مؤكد' if ok else 'غير مؤكد'}" for ticket,ok in results)+"\nراجع MT5."
             self._long("⏳ جاري إغلاق صفقات البوت فقط...",keyboard([[("↩️ رجوع","menu_risk")]]),self.controller.emergency,formatter,self.risk_keys(),parallel=True,important=True)
     def handle_input(self,state,text):
+        with self.controller.config_lock:
+            if self.controller.mode()=="LIVE":return self.main()
+            return self._input(state,text)
+    def _input(self,state,text):
         kind,key=state
         if kind=="model":
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{1,149}(?::[a-zA-Z0-9._-]+)?",text) or text.startswith("sk-or-") or "/" not in text:

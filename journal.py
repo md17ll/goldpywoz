@@ -15,6 +15,14 @@ class Journal:
             self.db.execute("CREATE TABLE IF NOT EXISTS close_attempts (account TEXT, position INTEGER, ts INTEGER, PRIMARY KEY(account,position))")
             self.db.execute("CREATE TABLE IF NOT EXISTS ai_usage (day TEXT PRIMARY KEY, calls INTEGER NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS paper_results (id INTEGER PRIMARY KEY, ts INTEGER, details TEXT, net REAL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS pending_send (account TEXT PRIMARY KEY, ts INTEGER)")
+    def pending_send(self,account):
+        with self.lock:return self.db.execute("SELECT 1 FROM pending_send WHERE account=?",(str(account),)).fetchone() is not None
+    def mark_send(self,account):
+        with self.lock,self.db:
+            return self.db.execute("INSERT OR IGNORE INTO pending_send VALUES(?,?)",(str(account),int(time.time()))).rowcount==1
+    def clear_send(self,account):
+        with self.lock,self.db:self.db.execute("DELETE FROM pending_send WHERE account=?",(str(account),))
     def record_entry(self,account,position,school,details):
         if not position or int(position)<=0:return
         with self.lock,self.db:

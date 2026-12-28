@@ -1,3 +1,13 @@
+# Gold AI Bridge 2.2.0 · Windows x64
+
+This build can execute real XAUUSDm orders. Verify the MT5 account and server before authorizing. The same dashboard follows the account connected in MT5, one at a time. A new live profile has no risk budget. Enable locally by typing the account number and separately starting or confirming an order. Live permission is session-only. Telegram cannot enable live execution. A manual stop stops entries only. Locking live disables local exit management as well. Monitor existing positions in MT5.
+
+## التحديث والتشغيل
+أغلق النسخة السابقة وثبّت التحديث فوقها. في حساباتي اختر اكتشاف تلقائي. لبدء الديمو تلقائياً بعد إعادة الفتح، فعّل استعادة الاتصال واستئناف الديمو ثم احفظ وشغّل. تتطلب الاستعادة نفس الحساب والسيرفر والنوع. لا يحتفظ البرنامج بكلمة مرور التداول. تيليغرام ومفاتيح الخدمات مشتركة، وإعدادات المخاطر والاستراتيجية والشارت خاصة بالحساب. الإعدادات المالية تحتاج حفظاً صريحاً. إعدادات الخروج تطبق عند الدخول. خيار التشغيل مع ويندوز من المثبت.
+
+تتعافى الجلسة بعد انقطاع مؤقت لنفس الحساب. يمنع بلوغ حد يومي الدخول لحين زوال الحظر. بعد أمر غير مؤكد راجع MT5 قبل رفع القفل من حساباتي. لا يعيد البرنامج إرسال الطلب تلقائياً. توقف الحاسوب أو إغلاق البرنامج يوقف المراقبة المحلية. الاختبارات الآلية لا تعتمد على حساب وسيط فعلي ولا تضمن سلامة التداول أو نتائجه.
+
+## Historical documentation (2.1.0 and older only, superseded)
 # Gold AI Bridge — 2.1.0 (Windows / Exness Standard)
 
 نسخة محلية على Windows x64 لربط بوت الذهب الحالي بمنصة MetaTrader 5. لا تحتاج إلى VPS أو MetaApi أو منفذ شبكة مفتوح. هذه نسخة تجربة تكامل: **التنفيذ على حساب Demo فقط، والحساب الحقيقي للقراءة فقط**. لا توجد ضمانات ربح أو حماية مطلقة من الخسارة.

@@ -25,12 +25,27 @@ class GoldMT5Connector:
         self.expected_login=None
         self.recovery=None
         self.last_recovery=0.0
+        self.identity="";self.live=False;self.permit=None
+    def account_key(self):
+        return self.identity if self.live else str(self.expected_login)
+    def authorize_live(self,identity):
+        with self.lock:
+            a,t=self._account()
+            if not self.live or identity!=self.identity or a.currency!="USD":raise BridgeError("تحقق من الحساب الحقيقي")
+            self.permit=identity
+    def eligible(self,a):
+        if self.live:
+            return self.permit==self.identity and a.trade_mode==getattr(self.api,"ACCOUNT_TRADE_MODE_REAL",2)
+        return a.trade_mode==self.api.ACCOUNT_TRADE_MODE_DEMO
+    def identify(self,a):
+        mode="DEMO" if a.trade_mode==self.api.ACCOUNT_TRADE_MODE_DEMO else "LIVE" if a.trade_mode==getattr(self.api,"ACCOUNT_TRADE_MODE_REAL",2) else "UNKNOWN"
+        return f"{mode}|{a.server}|{a.login}"
     def connect(self, login=None, password="", server="", path="", recovering=False):
         with self.lock:
             if self.api is None: raise BridgeError("تعذر تحميل مكتبة الربط الداخلية: "+(self.import_error or "MetaTrader5 unavailable"))
             self.connected=False
             self.expected_login=None
-            if not recovering: self.recovery=None
+            if not recovering: self.recovery=None;self.permit=None
             self.api.shutdown()
             kw={"timeout":15000}
             if login:
@@ -46,6 +61,13 @@ class GoldMT5Connector:
                 if login and int(account.login)!=int(login): raise BridgeError("Account login mismatch.")
                 if "exness" not in (str(account.server)+" "+str(account.company)).lower(): raise BridgeError("Only Exness accounts are supported.")
                 if not self.api.symbol_select(SYMBOL,True): raise BridgeError("Standard gold symbol XAUUSDm unavailable.")
+                key=self.identify(account)
+                if key.startswith("UNKNOWN"):raise BridgeError("نوع الحساب غير مدعوم")
+                if server and account.server!=server:raise BridgeError("Server mismatch.")
+                if recovering and key!=self.identity:
+                    self.permit=None;self.recovery=None
+                    raise BridgeError("Account changed. Reconnect locally.")
+                self.identity=key;self.live=key.startswith("LIVE|")
                 self.expected_login=int(account.login)
                 self.connected=True
                 result=self.snapshot()
@@ -61,21 +83,22 @@ class GoldMT5Connector:
             if self.connected or self.recovery is None or time.monotonic()-self.last_recovery<30: return False
             self.last_recovery=time.monotonic()
             login,server,path=self.recovery
-            self.connect(login=login,server=server,path=path,recovering=True)
+            self.connect(path=path,recovering=True)
             return True
     def disconnect(self):
         with self.lock:
-            self.recovery=None
+            self.recovery=None;self.permit=None
             self.connected=False
             self.expected_login=None
             if self.api: self.api.shutdown()
     def _account(self):
         if not self.api or not self.connected: raise BridgeError("MT5 is disconnected.")
         a=self.api.account_info(); t=self.api.terminal_info()
-        if a and a.login!=self.expected_login:
+        if a and (a.login!=self.expected_login or self.identify(a)!=self.identity):
+            self.permit=None
             self.connected=False
             self.recovery=None
-            raise BridgeError("Account changed. Reconnect locally.")
+            raise BridgeError("Account changed. Real-account execution locked. Real account requires confirmation. Reconnect locally.")
         if not a or not t or not t.connected:
             self.connected=False
             raise BridgeError("MT5 connection lost.")
@@ -87,7 +110,7 @@ class GoldMT5Connector:
             tick=self.api.symbol_info_tick(SYMBOL)
             positions=self.api.positions_get(symbol=SYMBOL)
             if positions is None: raise BridgeError("Could not read positions.")
-            return {"login":str(a.login),"server":a.server,"balance":float(a.balance),"equity":float(a.equity),
+            return {"identity":self.identity,"leverage":getattr(a,"leverage",0),"login":str(a.login),"server":a.server,"balance":float(a.balance),"equity":float(a.equity),
                     "currency":a.currency,"demo":a.trade_mode==self.api.ACCOUNT_TRADE_MODE_DEMO,
                     "trade_allowed":bool(a.trade_allowed and a.trade_expert and t.trade_allowed and not t.tradeapi_disabled),
                     "positions":len(positions),"bid":float(tick.bid) if tick else None,
@@ -194,8 +217,8 @@ class GoldMT5Connector:
         """Check execution eligibility before spending credits on automatic analysis."""
         with self.lock:
             a,t=self._account()
-            if a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO or a.currency!="USD" or not self.snapshot()["trade_allowed"]:
-                raise BridgeError("Demo USD account and Algo Trading required.")
+            if not self.eligible(a) or a.currency!="USD" or not self.snapshot()["trade_allowed"]:
+                raise BridgeError("تحقق من تفعيل الحساب وصلاحية التداول الآلي وعملة USD")
             if not risk_config_valid(config): raise BridgeError("Invalid risk configuration.")
             guard=entry_guard(config)
             if guard:return guard
@@ -215,8 +238,8 @@ class GoldMT5Connector:
         with self.lock:
             api=self.api
             a,t=self._account()
-            if a.trade_mode!=api.ACCOUNT_TRADE_MODE_DEMO: raise BridgeError("Real-account execution locked in this release.")
-            if a.currency!="USD": raise BridgeError("Demo risk controls currently require USD account currency.")
+            if not self.eligible(a):raise BridgeError("Real-account execution locked.")
+            if a.currency!="USD": raise BridgeError("Risk controls require USD account currency.")
             if not self.snapshot()["trade_allowed"]: raise BridgeError("Enable Algo Trading and Python API access in MT5.")
             if not risk_config_valid(config): raise BridgeError("Set explicit positive risk and loss limits before trading.")
             guard=entry_guard(config)
@@ -251,22 +274,24 @@ class GoldMT5Connector:
                 volume=float(desired)
             fill=api.ORDER_FILLING_FOK if info.filling_mode & 1 else api.ORDER_FILLING_IOC if info.filling_mode & 2 else api.ORDER_FILLING_RETURN
             req={"action":api.TRADE_ACTION_DEAL,"symbol":SYMBOL,"volume":volume,"type":order_type,
-                 "price":price,"sl":sl,"tp":tp,"deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"comment":"GoldAI demo",
+                 "price":price,"sl":sl,"tp":tp,"deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"comment":"GoldAI order",
                  "type_time":api.ORDER_TIME_GTC,"type_filling":fill}
             check=api.order_check(req)
             if not check or check.retcode!=0: raise BridgeError(f"Broker rejected preflight ({getattr(check,'retcode','none')}).")
             bar=market.get("execution_bar",market["candles"]["M1"][-1]["time"])
-            if not journal.reserve(a.login,bar): raise BridgeError("This candle already has an execution attempt.")
+            if not journal.reserve(self.account_key(),bar): raise BridgeError("This candle already has an execution attempt.")
             # Revalidate the actual active terminal after broker preflight.
             fresh,terminal=self._account()
-            if fresh.trade_mode!=api.ACCOUNT_TRADE_MODE_DEMO or fresh.currency!="USD" or not (fresh.trade_allowed and fresh.trade_expert and terminal.trade_allowed and not terminal.tradeapi_disabled):
+            if not self.eligible(fresh) or fresh.currency!="USD" or not (fresh.trade_allowed and fresh.trade_expert and terminal.trade_allowed and not terminal.tradeapi_disabled):
                 raise BridgeError("Demo account or trade permission changed before submission.")
             positions=api.positions_get(symbol=SYMBOL);orders=api.orders_get(symbol=SYMBOL)
             if positions is None or orders is None or positions or orders:raise BridgeError("Position/order state changed before submission.")
             if not allowed(): raise BridgeError("Trading stopped before submission.")
+            if not journal.mark_send(self.account_key()):raise BridgeError("Uncertain order pending. Inspect MT5.")
             start=time.monotonic();result=api.order_send(req);latency_ms=round((time.monotonic()-start)*1000)
             if result is None: raise BridgeError("Uncertain order result. Inspect MT5; do not retry.")
             if result.retcode!=api.TRADE_RETCODE_DONE: raise BridgeError(f"Order not confirmed (retcode {result.retcode}); inspect terminal.")
+            journal.clear_send(self.account_key())
             position_id=0
             try:
                 deals=api.history_deals_get(ticket=int(result.deal))
@@ -277,10 +302,10 @@ class GoldMT5Connector:
                     own=[p for p in (api.positions_get(symbol=SYMBOL) or []) if p.magic==MAGIC]
                     if len(own)==1:position_id=int(getattr(own[0],"identifier",own[0].ticket))
                 except Exception:pass
-            return {"order":int(result.order),"deal":int(result.deal),"volume":float(result.volume),"price":float(result.price),"sl":sl,"tp":tp,"position":position_id,"account":str(a.login),"requested_price":price,"latency_ms":latency_ms,"point":float(info.point),"slippage":abs(float(result.price)-price)}
+            return {"order":int(result.order),"deal":int(result.deal),"volume":float(result.volume),"price":float(result.price),"sl":sl,"tp":tp,"position":position_id,"account":self.account_key(),"requested_price":price,"latency_ms":latency_ms,"point":float(info.point),"slippage":abs(float(result.price)-price)}
     def _demo_account(self):
         a,t=self._account()
-        if a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO or a.currency!="USD":raise BridgeError("Demo USD account required.")
+        if not self.eligible(a) or a.currency!="USD":raise BridgeError("الحساب غير مفعل للتنفيذ")
         if not (a.trade_allowed and a.trade_expert and t.trade_allowed and not t.tradeapi_disabled):raise BridgeError("Trading permission unavailable.")
         return a,t
     def quote(self):
@@ -314,10 +339,10 @@ class GoldMT5Connector:
         """Lightweight read for independent exit worker."""
         with self.lock:
             a,t=self._account()
-            if a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO or a.currency!="USD":return []
+            if not self.eligible(a) or a.currency!="USD":return []
             positions=self.api.positions_get(symbol=SYMBOL)
             if positions is None:raise BridgeError("Position state unavailable.")
-            return [{"account":str(a.login),"position":int(getattr(p,"identifier",p.ticket)),"ticket":int(p.ticket),
+            return [{"account":self.account_key(),"position":int(getattr(p,"identifier",p.ticket)),"ticket":int(p.ticket),
                      "side":"BUY" if p.type==self.api.POSITION_TYPE_BUY else "SELL","volume":float(p.volume),"price":float(p.price_open),
                      "profit":float(p.profit),"swap":float(getattr(p,"swap",0)),"sl":float(p.sl),"tp":float(p.tp),"time":int(p.time)}
                     for p in positions if getattr(p,"magic",None)==MAGIC]
@@ -350,14 +375,16 @@ class GoldMT5Connector:
             fill=api.ORDER_FILLING_FOK if info.filling_mode&1 else api.ORDER_FILLING_IOC if info.filling_mode&2 else api.ORDER_FILLING_RETURN
             req={"action":api.TRADE_ACTION_DEAL,"position":p.ticket,"symbol":SYMBOL,"volume":p.volume,
                  "type":api.ORDER_TYPE_SELL if sell else api.ORDER_TYPE_BUY,"price":q["bid"] if sell else q["ask"],
-                 "deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"type_filling":fill,"type_time":api.ORDER_TIME_GTC,"comment":"GoldAI demo exit"}
+                 "deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"type_filling":fill,"type_time":api.ORDER_TIME_GTC,"comment":"GoldAI exit"}
             check=api.order_check(req)
             if not check or check.retcode!=0:raise BridgeError("Close preflight rejected.")
             fresh,fp=self._own_position(ticket)
             if int(fresh.login)!=int(a.login) or fp.volume!=p.volume:raise BridgeError("Position changed before close.")
-            if not journal.reserve_close(a.login,getattr(p,"identifier",p.ticket)):raise BridgeError("Close already attempted; inspect MT5 before another request.")
+            if not journal.reserve_close(self.account_key(),getattr(p,"identifier",p.ticket)):raise BridgeError("Close already attempted; inspect MT5 before another request.")
+            if not journal.mark_send(self.account_key()):raise BridgeError("Uncertain order pending. Inspect MT5.")
             result=api.order_send(req)
             if result is None or result.retcode!=api.TRADE_RETCODE_DONE:raise BridgeError("Close not confirmed; inspect MT5. No automatic retry.")
+            journal.clear_send(self.account_key())
             return {"ticket":int(ticket),"reason":reason,"deal":int(result.deal),"price":float(result.price)}
     def tighten_stop(self,ticket,stop):
         """Only improve protection, keep TP, verify broker limits and live account."""
