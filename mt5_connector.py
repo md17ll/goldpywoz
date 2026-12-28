@@ -8,9 +8,16 @@ class BridgeError(RuntimeError): pass
 
 class GoldMT5Connector:
     def __init__(self, api=None):
+        self.import_error=""
         if api is None:
-            try: import MetaTrader5 as api
-            except ImportError: api=None
+            try:
+                # The native MT5 extension loads NumPy dynamically. Import it explicitly
+                # so its Python modules and native DLLs are included in the Windows build.
+                import numpy
+                import MetaTrader5 as api
+            except Exception as exc:
+                self.import_error=f"{type(exc).__name__}: {exc}"
+                api=None
         self.api=api
         self.lock=threading.RLock()
         self.connected=False
@@ -19,7 +26,7 @@ class GoldMT5Connector:
         self.last_recovery=0.0
     def connect(self, login=None, password="", server="", path="", recovering=False):
         with self.lock:
-            if self.api is None: raise BridgeError("Install MetaTrader5 on Windows.")
+            if self.api is None: raise BridgeError("تعذر تحميل مكتبة الربط الداخلية: "+(self.import_error or "MetaTrader5 unavailable"))
             self.connected=False
             self.expected_login=None
             if not recovering: self.recovery=None

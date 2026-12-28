@@ -1,5 +1,5 @@
 #define AppName "Gold AI Bridge"
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.1"
 #define AppExe "Gold-AI-Bridge.exe"
 [Setup]
 AppId={{8EC7E5CB-89AA-4C8A-A25A-BEA7D006FCDB}
@@ -19,7 +19,7 @@ WizardStyle=modern
 SetupIconFile=assets\gold-ai.ico
 UninstallDisplayIcon={app}\{#AppExe}
 OutputDir=installer-output
-OutputBaseFilename=Gold-AI-Bridge-Setup-1.0.0
+OutputBaseFilename=Gold-AI-Bridge-Setup-1.0.1
 Compression=lzma2
 SolidCompression=yes
 AppMutex=Local\GoldAIBridgeDesktop
@@ -37,7 +37,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "autostart"; Description: "Start Gold AI Bridge when I sign in to Windows"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
-Source: "dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\Gold-AI-Bridge\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "INSTALL-NOTES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 

@@ -17,10 +17,21 @@ jobs:
           architecture: x64
       - name: Install build dependencies
         run: python -m pip install -r requirements-build.txt
+      - name: Verify native libraries before packaging
+        run: python -c "import numpy; import MetaTrader5; print(numpy.__version__, MetaTrader5.__version__)"
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Build Windows executable
-        run: python -m PyInstaller --noconfirm --clean --windowed --onefile --name Gold-AI-Bridge --icon assets/gold-ai.ico --collect-all MetaTrader5 desktop.py
+        run: python -m PyInstaller --noconfirm --clean --windowed --onedir --name Gold-AI-Bridge --icon assets/gold-ai.ico --collect-all MetaTrader5 --collect-all numpy --hidden-import MetaTrader5._core desktop.py
+      - name: Test frozen native library import
+        shell: pwsh
+        run: |
+          $report = Join-Path $PWD 'frozen-check.json'
+          $exe = Join-Path $PWD 'dist\Gold-AI-Bridge\Gold-AI-Bridge.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList @('--self-test', ('"' + $report + '"')) -Wait -PassThru
+          if (!(Test-Path $report)) { throw "Frozen program did not produce its report: $($p.ExitCode)" }
+          Get-Content $report
+          if ($p.ExitCode -ne 0 -or !(Get-Content $report -Raw | ConvertFrom-Json).ok) { throw 'Frozen native library import failed' }
       - name: Build Windows installer
         shell: pwsh
         run: |
@@ -35,7 +46,7 @@ jobs:
       - name: Test silent installation, update and uninstall
         shell: pwsh
         run: |
-          $setup = Join-Path $PWD 'installer-output\Gold-AI-Bridge-Setup-1.0.0.exe'
+          $setup = Join-Path $PWD 'installer-output\Gold-AI-Bridge-Setup-1.0.1.exe'
           $install = Join-Path $env:LOCALAPPDATA 'Programs\Gold AI Bridge'
           $data = Join-Path $env:LOCALAPPDATA 'GoldAIBridge'
           New-Item -ItemType Directory -Force -Path $data | Out-Null
@@ -46,7 +57,12 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Fresh installation failed: $($p.ExitCode)" }
           $exe = Join-Path $install 'Gold-AI-Bridge.exe'
           if (!(Test-Path $exe)) { throw 'Installed executable missing' }
-          if ((Get-FileHash $exe).Hash -ne (Get-FileHash 'dist\Gold-AI-Bridge.exe').Hash) { throw 'Installed executable hash mismatch' }
+          $installedReport = Join-Path $PWD 'installed-check.json'
+          $p = Start-Process -FilePath $exe -ArgumentList @('--self-test', ('"' + $installedReport + '"')) -Wait -PassThru
+          if (!(Test-Path $installedReport)) { throw 'Installed EXE did not produce test report' }
+          Get-Content $installedReport
+          if ($p.ExitCode -ne 0 -or !(Get-Content $installedReport -Raw | ConvertFrom-Json).ok) { throw 'Installed native library import failed' }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash 'dist\Gold-AI-Bridge\Gold-AI-Bridge.exe').Hash) { throw 'Installed executable hash mismatch' }
           $desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Gold AI Bridge.lnk'
           $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Gold AI Bridge.lnk'
           if (!(Test-Path $desktop) -or !(Test-Path $startup)) { throw 'Requested shortcuts missing' }
@@ -59,12 +75,12 @@ jobs:
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: Gold-AI-Bridge-Setup-1.0.0
-          path: installer-output/Gold-AI-Bridge-Setup-1.0.0.exe
+          name: Gold-AI-Bridge-Setup-1.0.1
+          path: installer-output/Gold-AI-Bridge-Setup-1.0.1.exe
           if-no-files-found: error
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: Gold-AI-Bridge-Windows-x64
-          path: dist/Gold-AI-Bridge.exe
+          path: dist/Gold-AI-Bridge/
           if-no-files-found: error

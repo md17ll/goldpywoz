@@ -1,5 +1,6 @@
 """Gold AI Bridge | Desktop dashboard. Python 3.11+ / Windows x64."""
-import os, sys, threading, queue, time, datetime, tkinter as tk
+import os, sys, threading, queue, time, datetime, json, tkinter as tk
+from pathlib import Path
 from tkinter import ttk, messagebox, filedialog
 from settings import Settings, ROOT
 from journal import Journal
@@ -10,7 +11,7 @@ from bot import Telegram
 from risk_manager import positive
 import webbrowser
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 TR={'Overview': 'الرئيسية', 'Account': 'حساب التداول', 'Services': 'الخدمات والربط', 'Risk & strategy': 'المخاطر والاستراتيجية', 'Diagnostics': 'فحص حالة النظام', 'Activity': 'سجل النشاط', 'Balance': 'الرصيد', 'Equity': 'السيولة', 'Gold bid / ask': 'أسعار بيع / شراء الذهب', 'Open positions': 'الصفقات المفتوحة', 'System status': 'حالة النظام', 'AI engine': 'الذكاء الاصطناعي', 'Execution': 'التداول', 'Latest AI analysis': 'آخر تحليل ذكي', 'Analyze now': 'تحليل الآن', 'Start demo': 'تشغيل تجريبي', 'Stop': 'إيقاف', 'Emergency close': 'إغلاق طارئ', 'Connect to MetaTrader 5': 'ربط حساب MetaTrader 5', 'Trading login (optional for auto-detect)': 'رقم حساب التداول (اختياري للاكتشاف التلقائي)', 'Trading server (exact name in Exness)': 'اسم سيرفر Exness', 'Trading password (not saved or sent to Telegram)': 'كلمة مرور التداول (لا تحفظ خارج MT5)', 'MT5 executable path (optional)': 'مسار منصة MT5 (اختياري)', 'Browse terminal…': 'اختيار ملف المنصة', 'Auto-detect': 'اكتشاف تلقائي', 'Connect account': 'ربط الحساب', 'Disconnect': 'فصل الحساب', 'Secure service configuration': 'إعدادات الربط الآمنة', 'Telegram bot token': 'توكن بوت تيليغرام', 'Telegram owner numeric ID': 'معرّف تيليغرام الخاص بك', 'OpenRouter API key': 'مفتاح OpenRouter', 'OpenRouter model ID': 'اسم نموذج الذكاء الاصطناعي', 'Save encrypted settings': 'حفظ مشفّر', 'Start Telegram': 'تشغيل البوت', 'Stop Telegram': 'إيقاف البوت', 'Demo risk controls': 'إدارة مخاطر الحساب التجريبي', 'Strategy': 'الاستراتيجية', 'Risk per trade (USD)': 'المخاطرة لكل صفقة (دولار)', 'Daily loss limit (USD)': 'حد الخسارة اليومية (دولار)', 'Daily profit limit (0 = off)': 'حد الربح اليومي (0 = إلغاء)', 'Maximum lot': 'الحد الأقصى للوت', 'Maximum spread (price units)': 'أقصى سبريد (بوحدة السعر)', 'Analysis interval (seconds)': 'فترة التحليل (ثانية)', 'Save risk settings': 'حفظ إعدادات المخاطر', 'Full system diagnostics': 'فحص شامل للنظام', 'Run diagnostics': 'بدء الفحص', 'Reconnect MT5': 'إعادة ربط MT5', 'Local event journal': 'سجل الأحداث المحلي', 'Refresh': 'تحديث', 'DEMO EXECUTION ONLY': 'تنفيذ تجريبي فقط', 'Live accounts: read-only': 'الحساب الحقيقي: قراءة فقط'}
 BG="#11141a"; PANEL="#1b2029"; CARD="#222935"; GOLD="#e3b969"
 TEXT="#f2f3f5"; MUTED="#a2adbd"; GREEN="#63dbab"; RED="#ff8d8d"; BLUE="#9fbfea"
@@ -185,6 +186,10 @@ class App:
                 try: out.append((name,"PASS",str(fn())[:180]))
                 except Exception as exc: out.append((name,"FAIL",str(exc)[:180]))
             check("Local database",lambda: "Readable; "+str(len(self.journal.recent(5)))+" recent events")
+            def native_check():
+                if self.bridge.api is None: raise BridgeError(self.bridge.import_error or "MT5 library unavailable")
+                return str(self.bridge.api.__version__)
+            check("MT5 native library",native_check)
             check("MT5 account",lambda: self.bridge.snapshot()["server"])
             check("Market data",lambda: str(self.bridge.market()["symbol"])+" active quotes")
             check("Deal history",lambda: str(self.bridge.daily_pnl()))
@@ -303,7 +308,25 @@ class App:
             except queue.Empty: self.root.after(100,wait_exit)
         wait_exit()
 
+def self_test(report_path):
+    """Run from the actual standalone Windows executable; never connect or send orders."""
+    report={"app_version":VERSION,"ok":False}
+    try:
+        import numpy as np
+        bridge=GoldMT5Connector()
+        if bridge.api is None: raise RuntimeError(bridge.import_error or "MT5 library unavailable")
+        required=("initialize","account_info","symbol_info_tick","copy_rates_from_pos","order_check","order_send")
+        if not all(callable(getattr(bridge.api,x,None)) for x in required): raise RuntimeError("Missing native API functions")
+        if float(np.mean(np.array([1.0,3.0])))!=2.0: raise RuntimeError("NumPy computation failed")
+        report.update(ok=True,mt5_version=bridge.api.__version__,numpy_version=np.__version__,functions=list(required))
+    except Exception as exc:
+        report["error"]=f"{type(exc).__name__}: {exc}"
+    Path(report_path).write_text(json.dumps(report,indent=2),encoding="utf-8")
+    return 0 if report["ok"] else 1
+
 def main():
+    if len(sys.argv)==3 and sys.argv[1]=="--self-test":
+        sys.exit(self_test(sys.argv[2]))
     if os.name!="nt":
         print("Gold AI Bridge needs Windows and the installed MT5 terminal.")
         return

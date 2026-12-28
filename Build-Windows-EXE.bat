@@ -6,9 +6,9 @@ if errorlevel 1 goto failed
 if errorlevel 1 goto failed
 ".venv\Scripts\python.exe" -m unittest discover -s tests -v
 if errorlevel 1 goto failed
-".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --onefile --name Gold-AI-Bridge --collect-all MetaTrader5 desktop.py
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --onedir --name Gold-AI-Bridge --icon assets/gold-ai.ico --collect-all MetaTrader5 --collect-all numpy --hidden-import MetaTrader5._core desktop.py
 if errorlevel 1 goto failed
-echo Built dist\Gold-AI-Bridge.exe
+echo Built dist\Gold-AI-Bridge\Gold-AI-Bridge.exe
 pause
 exit /b
 :failed

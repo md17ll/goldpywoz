@@ -1,4 +1,4 @@
-# Gold AI Bridge — 1.0.0 (Windows / Exness Standard)
+# Gold AI Bridge — 1.0.1 (Windows / Exness Standard)
 
 نسخة محلية على Windows x64 لربط بوت الذهب الحالي بمنصة MetaTrader 5. لا تحتاج إلى VPS أو MetaApi أو منفذ شبكة مفتوح. هذه نسخة تجربة تكامل: **التنفيذ على حساب Demo فقط، والحساب الحقيقي للقراءة فقط**. لا توجد ضمانات ربح أو حماية مطلقة من الخسارة.
 
@@ -35,7 +35,7 @@
 
 ## بناء Windows
 
-شغّل Build-Windows-EXE.bat على Windows x64 (Python 3.11/3.12). سيشغّل الاختبارات ثم يبني dist\Gold-AI-Bridge.exe. بناء GitHub Actions، عند توفر صلاحية تعديل workflows، يقوم بالشيء نفسه على Windows runner. لا يوجد توقيع رقمي للملف التنفيذي.
+شغّل Build-Windows-EXE.bat على Windows x64 (Python 3.11/3.12). سيشغّل الاختبارات ثم يبني dist\Gold-AI-Bridge\Gold-AI-Bridge.exe. بناء GitHub Actions، عند توفر صلاحية تعديل workflows، يقوم بالشيء نفسه على Windows runner. لا يوجد توقيع رقمي للملف التنفيذي.
 
 ## اختبارات
 ```bash
@@ -46,7 +46,10 @@ python -m unittest discover -s tests -v
 
 ## برنامج التثبيت الرسمي للمشروع
 
-من GitHub Actions نزّل Gold-AI-Bridge-Setup-1.0.0.exe ثم ثبّته على Windows 10/11 x64. 
+من GitHub Actions نزّل Gold-AI-Bridge-Setup-1.0.1.exe ثم ثبّته على Windows 10/11 x64. 
 يُثبّت البرنامج للمستخدم الحالي دون صلاحيات المدير، ويتيح اختصار سطح المكتب والتشغيل مع تسجيل الدخول إلى ويندوز (اختياري).
 يستخدم مثبت Inno Setup معرف تطبيق ثابتاً للتحديث فوق التثبيت السابق. بيانات %LOCALAPPDATA%\GoldAIBridge لا يحذفها المثبت أو برنامج إلغاء التثبيت.
 أغلق البرنامج يدوياً قبل التحديث أو إلغاء التثبيت؛ لا تغلق المنصة أو صفقاتك تلقائياً. بدء البرنامج مع Windows لا يفعّل التداول من تلقاء نفسه.
+
+### 1.0.1
+إصلاح تجميع مكتبة MetaTrader5 وNumPy داخل المثبت. يختبر مسار CI تحميل المكتبات من EXE المثبت نفسه بدون حساب أو إرسال صفقات. لا يحتاج المستخدم إلى تثبيت Python.
