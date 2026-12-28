@@ -17,7 +17,25 @@ class Journal:
             self.db.execute("CREATE TABLE IF NOT EXISTS paper_results (id INTEGER PRIMARY KEY, ts INTEGER, details TEXT, net REAL)")
             if "account" not in [r[1] for r in self.db.execute("PRAGMA table_info(paper_results)")]:
                 self.db.execute("ALTER TABLE paper_results ADD COLUMN account TEXT NOT NULL DEFAULT 'legacy'")
+            self.db.execute("CREATE TABLE IF NOT EXISTS coach_reports (account TEXT PRIMARY KEY, report TEXT NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS pending_send (account TEXT PRIMARY KEY, ts INTEGER)")
+    def coach_report(self,account):
+        with self.lock:
+            row=self.db.execute("SELECT report FROM coach_reports WHERE account=?",(str(account),)).fetchone()
+        return json.loads(row[0]) if row else {}
+    def save_coach(self,account,report):
+        with self.lock,self.db:
+            self.db.execute("INSERT OR REPLACE INTO coach_reports VALUES(?,?)",(str(account),json.dumps(report,ensure_ascii=False,allow_nan=False)))
+    def coach_outcomes(self,account,identity=None):
+        with self.lock:
+            data=list(self.db.execute("SELECT school,outcome,details FROM trade_memory WHERE account=? AND outcome IS NOT NULL ORDER BY exit_time DESC,position DESC LIMIT 2000",(str(account),)))
+        result=[]
+        for k,v,d in reversed(data):
+            details=json.loads(d)
+            if identity is not None and details.get("identity")!=identity:continue
+            if details.get("source")=="ai" or k=="Manual":continue
+            result.append({"school":k,"net":v,"risk_estimate":details.get("filled_risk_estimate") or details.get("risk_estimate")})
+        return result
     def pending_send(self,account):
         with self.lock:return self.db.execute("SELECT 1 FROM pending_send WHERE account=?",(str(account),)).fetchone() is not None
     def mark_send(self,account):

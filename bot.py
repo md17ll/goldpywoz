@@ -3,6 +3,7 @@ import threading, time, json, urllib.error, math, re, hashlib
 from ai_engine import request_json, SCHOOLS, safe_text
 from diagnostics import system_report, report_text, key_summary, model_summary
 from risk_manager import risk_config_valid
+from presets import PROFILES
 from strategies import CATALOG, requires_ai
 
 def keyboard(rows):
@@ -229,14 +230,25 @@ class Telegram:
             [("حد سلسلة الخسارة","risk:max_loss_streak"),("تراجع صافي اليوم","risk:max_drawdown_usd")],[("الانحراف","risk:max_deviation_points"),("حد طلبات AI","risk:max_daily_ai_calls")],[("إدارة الخروج","menu_exit"),("الجلسات والأخبار","menu_calendar")],[("⏹ إيقاف التداول","stop"),("🚨 إغلاق طوارئ Demo","emergency_confirm")],BACK_ROW])
     def risk_page(self,notice=""):
         c=self.settings.snapshot()
-        return self.render(f"🛡️ إدارة المخاطر (Demo فقط)\n\nالمخاطرة: {c['risk_budget']} USD\nحد الخسارة: {c['max_daily_loss']} USD\nحد الربح: {c['daily_profit_limit']} USD\nأقصى لوت: {c['max_lot']}\nأقصى سبريد: {c['max_spread']}\nالفاصل: {c['interval']} ثانية\nحد الدخول: {c.get('max_daily_trades',0)}\nالتهدئة: {c.get('cooldown_seconds',60)} ثانية\n\nالحالة: {'مضبوطة' if risk_config_valid(c) else 'تحتاج ضبط الحدود'}\nأي تعديل يوقف فتح صفقات جديدة."+("\n\n"+notice if notice else ""),self.risk_keys())
+        preset=c.get("risk_preset","custom")
+        if preset in PROFILES:
+            try:c=self.controller.effective(c)
+            except Exception:return self.render("اربط MT5 لحساب حدود الملف التلقائي.",keyboard([BACK_ROW]))
+            notice=(notice+"\n" if notice else "")+"ملف "+PROFILES[preset][0]+" · تعديل الملف من ويندوز؛ القيم المحسوبة محمية."
+        return self.render(f"🛡️ إدارة المخاطر (Demo فقط)\n\nالمخاطرة: {c['risk_budget']} USD\nحد الخسارة: {c['max_daily_loss']} USD\nحد الربح: {c['daily_profit_limit']} USD\nأقصى لوت: {c['max_lot']}\nأقصى سبريد: {c['max_spread']}\nالفاصل: {c['interval']} ثانية\nحد الدخول: {c.get('max_daily_trades',0)}\nالتهدئة: {c.get('cooldown_seconds',60)} ثانية\n\nالحالة: {'مضبوطة' if risk_config_valid(c) else 'تحتاج ضبط الحدود'}\nحالة الدخول مستقلة عن حفظ الإعدادات."+("\n\n"+notice if notice else ""),self.risk_keys())
     def exit_page(self,notice=""):
         c=self.settings.snapshot()
+        if c.get("risk_preset","custom") in PROFILES:
+            try:c=self.controller.effective(c)
+            except Exception:return self.render("اربط MT5 لحساب سياسة الخروج.",keyboard([BACK_ROW]))
+            return self.render("إدارة الخروج التلقائي · Demo\nSL / TP حسب ATR والعائد/المخاطرة. التعادل عند 1R والوقف المتحرك عند 1.5R. المدة القصوى: "+str(c["max_hold_seconds"])+" ثانية. التعديل من ويندوز.",keyboard([[("رجوع للمخاطر","menu_risk")],BACK_ROW]))
         return self.render("إدارة الخروج · Demo\n"+"\n".join(f"{label}: {c[k]}" for k,(label,_,_) in EXIT_FIELDS.items())+"\n0 يعطّل الخاصية. سياسة الصفقات القائمة لا تتغير.\n"+notice,keyboard([[(label,"risk:"+k)] for k,(label,_,_) in EXIT_FIELDS.items()]+[[("رجوع للمخاطر","menu_risk")],BACK_ROW]))
     def lab_page(self,notice=""):
         p=self.controller.paper_status();account=self.controller.bridge.expected_login
         stats=self.journal.learning_stats(account) if account else []
         report="\n".join(f"{r['school']}: {r['count']} | {r['net']:+.2f} USD | {'مؤهل' if r['count']>=20 else 'بيانات قليلة'}" for r in stats) or "لا توجد نتائج مؤكدة لهذا الحساب"
+        coach=self.journal.coach_report(self.controller.bridge.identity) if account and self.controller.mode()=="Demo" else {}
+        notice=notice+"\nالتدريب: "+(coach.get("accepted") or "لا مرشح مثبت")+" · "+self.controller.coach_status if self.controller.mode()=="Demo" else notice
         return self.render(f"Paper (محاكاة) | {'نشط' if p['active'] else 'متوقف'}\n{p['reason']}\n{p['count']} إغلاقات | {p['net']:+.2f} USD\n\nذاكرة النتائج\n{report}\n{notice}",keyboard([[("تحديث","menu_lab"),("إيقاف Paper","paper_stop")],[("تشغيل Paper","paper_start_confirm")],BACK_ROW]))
     def _long(self,title,markup,work,format_result,final_markup=None,parallel=False,important=False):
         if not parallel:
@@ -348,6 +360,7 @@ class Telegram:
         elif action=="paper_stop":
             self.controller.stop_paper();self.lab_page("أوقفنا فتح محاكاة جديدة. أغلق المركز من ويندوز عند الحاجة.")
         elif action.startswith("risk:") and action[5:] in RISK_FIELDS:
+            if c.get("risk_preset","custom")!="custom":return self.risk_page("الملف التلقائي مفعّل؛ عدّل الملف محلياً من ويندوز.")
             key=action[5:];label,minimum,maximum=RISK_FIELDS[key]
             self.render(f"✏ {label}\nالقيمة الحالية: {c[key]}\nأرسل الرقم الجديد.",keyboard([[("↩️ رجوع","menu_exit" if key in EXIT_FIELDS else "menu_risk")]]),input_state=("risk",key))
         elif action=="emergency_confirm":
@@ -371,6 +384,7 @@ class Telegram:
                 self.render("اسم النموذج غير صالح. أرسل معرفاً مثل openrouter/free، وليس المفتاح.",keyboard([[("↩️ رجوع","menu_ai")]]),input_state=state);return
             self.controller.apply_settings({"model":text});self.ai_page("تم الحفظ؛ حالة المحرك لم تتغير.")
         elif kind=="risk" and key in RISK_FIELDS:
+            if self.settings.snapshot().get("risk_preset","custom")!="custom":return self.risk_page("الملف التلقائي مفعّل؛ لا تُعدّل قيمه من تيليغرام.")
             label,minimum,maximum=RISK_FIELDS[key]
             digits=str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫","01234567890123456789.")
             try:

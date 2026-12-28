@@ -15,10 +15,12 @@ from controller import Controller
 from bot import Telegram
 from risk_manager import risk_config_valid, atr
 from lab import backtest
+from presets import PROFILES,effective
+from coach import losses_by_school
 from market_guard import read_calendar
 from diagnostics import system_report, report_text, key_summary, model_summary
 
-VERSION="3.1.0"
+VERSION="4.0.0"
 BG="#0b1018"; PANEL="#121b28"; CARD="#172333"; EDGE="#26374a"
 TEXT="#eaf0f6"; MUTED="#94a7ba"; GREEN="#36d6a0"; RED="#ff7385"; GOLD="#eac789"
 FRAMES=("M1","M5","M15","M30","H1","H4")
@@ -59,7 +61,7 @@ HELP={
 "max_daily_ai_calls":"عدد طلبات OpenRouter يومياً. صفر = لا حد محلي؛ التداول التلقائي المحلي لا يستخدمه.",
 "strict_mode":"يرفض التذبذب غير الاعتيادي والسبريد المرتفع مقابل ATR، وتعارض الاتجاه في السوق الاتجاهي؛ يحسب العائد والمخاطرة والتكاليف قبل الإرسال.",
 "min_reward_risk":"عائد تقديري ÷ خسارة تقديرية. يؤخذ الأصغر من هدف TP وهدف الإغلاق السريع. قد ينتظر إذا كان الحد الأدنى للعقد غير مناسب. يعمل في وضع الدقة.",
-"risk_equity_pct":"سقف إضافي للخسارة كنسبة من قيمة الحساب الحالية. صفر = معطل. يعمل في وضع الدقة.",
+"risk_equity_pct":"سقف إضافي للخسارة كنسبة من قيمة الحساب الحالية. صفر = معطل.",
 "scalp_profit_usd":"إغلاق سريع عند بلوغ صافي ربح تقديري بهذه القيمة؛ الصفر يعطل. يختلف التنفيذ الفعلي بسبب السعر والتكاليف.",
 "max_hold_seconds":"إغلاق بعد هذه المدة ولو كانت الصفقة خاسرة. صفر = لا حد زمني.",
 "exit_fee_buffer_usd":"احتياط تكلفة عند حساب الخروج وتقدير المخاطرة. لا يمثل ضماناً للتكاليف الفعلية.",
@@ -159,19 +161,27 @@ class CandleChart(W.QWidget):
     def leaveEvent(self,e):self.cursor=None;self.update()
     def paintEvent(self,e):
         p=G.QPainter(self);p.setRenderHint(G.QPainter.Antialiasing);p.fillRect(self.rect(),G.QColor("#0d1521"))
-        w,h=self.width(),self.height();plot=C.QRectF(12,13,max(1,w-81),max(1,h-49))
+        w,h=self.width(),self.height();plot=C.QRectF(12,13,max(1,w-102),max(1,h-49))
         data=self.candles[max(0,len(self.candles)-self.offset-self.count):len(self.candles)-self.offset]
         p.setFont(G.QFont("Segoe UI",9))
         if not data:
             p.setPen(G.QColor(MUTED));p.drawText(self.rect(),C.Qt.AlignCenter,"لا توجد شموع متصلة • MT5");return
         lo=min(r["low"] for r in data);hi=max(r["high"] for r in data)
+        live_bid=self.bid if self.offset==0 and self.bid is not None and math.isfinite(self.bid) else None
+        if live_bid is not None:
+            lo=min(lo,live_bid);hi=max(hi,live_bid)
         pad=max((hi-lo)*.09,.05);lo-=pad;hi+=pad;span=hi-lo
         height=plot.height()*.82; price_y=lambda v:plot.top()+(hi-v)*height/span
-        step=plot.width()/len(data)
+        # Keep a visible price-axis gutter plus a future space after the latest candle.
+        blank=min(58,max(28,plot.width()*.08))
+        step=max(1,(plot.width()-blank)/len(data))
+        quote_y=price_y(live_bid) if live_bid is not None else -100
+        p.setPen(G.QPen(G.QColor("#293b4e"),1));p.drawLine(C.QPointF(plot.right(),plot.top()),C.QPointF(plot.right(),plot.bottom()))
         for i in range(5):
             price=hi-span*i/4;y=price_y(price);p.setPen(G.QPen(G.QColor("#253346"),1,C.Qt.DotLine))
             p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
-            p.setPen(G.QColor(MUTED));p.drawText(C.QRectF(plot.right()+5,y-9,62,18),C.Qt.AlignVCenter,f"{price:.2f}")
+            if abs(y-quote_y)>21:
+                p.setPen(G.QColor(MUTED));p.drawText(C.QRectF(plot.right()+8,y-9,78,18),C.Qt.AlignVCenter|C.Qt.AlignHCenter,f"{price:.2f}")
         maxvol=max(1,max(r["tick_volume"] for r in data));avg=data[0]["close"];path=G.QPainterPath()
         for i,r in enumerate(data):
             x=plot.left()+step*(i+.5);color=G.QColor(GREEN if r["close"]>=r["open"] else RED)
@@ -192,12 +202,12 @@ class CandleChart(W.QWidget):
                 if lo<val<hi:
                     y=price_y(val);p.setPen(G.QPen(G.QColor(col),1,C.Qt.DashLine));p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
                     p.drawText(C.QPointF(plot.left()+3,y-3),name)
-        if self.bid is not None and lo<=self.bid<=hi:
-            y=price_y(self.bid);p.setPen(G.QPen(G.QColor(GREEN),1,C.Qt.DotLine));p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
-            p.fillRect(C.QRectF(plot.right()+2,y-9,64,18),G.QColor("#17634f"));p.setPen(G.QColor(TEXT));p.drawText(C.QRectF(plot.right()+3,y-9,63,18),C.Qt.AlignCenter,f"{self.bid:.2f}")
+        if live_bid is not None and lo<=live_bid<=hi:
+            y=price_y(live_bid);p.setPen(G.QPen(G.QColor(GREEN),1,C.Qt.DotLine));p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
+            p.fillRect(C.QRectF(plot.right()+7,y-10,76,20),G.QColor("#17634f"));p.setPen(G.QColor(TEXT));p.drawText(C.QRectF(plot.right()+7,y-10,76,20),C.Qt.AlignCenter,f"{live_bid:.2f}")
         for i in (0,len(data)//2,len(data)-1):
             x=plot.left()+step*(i+.5);p.setPen(G.QColor(MUTED));p.drawText(C.QRectF(max(4,min(x-36,plot.right()-72)),plot.bottom()+6,72,17),C.Qt.AlignCenter,fmt_time(data[i]["time"])[6:])
-        if self.cursor and plot.contains(self.cursor):
+        if self.cursor and plot.contains(self.cursor) and self.cursor.x()<plot.right()-blank:
             x,y=self.cursor.x(),self.cursor.y();i=max(0,min(len(data)-1,int((x-plot.left())/step)));r=data[i]
             p.setPen(G.QPen(G.QColor("#8da2b9"),1,C.Qt.DashLine));p.drawLine(C.QPointF(x,plot.top()),C.QPointF(x,plot.bottom()));p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
             msg=f"{fmt_time(r['time'])} UTC  •  O {r['open']:.2f}  H {r['high']:.2f}  L {r['low']:.2f}  C {r['close']:.2f}"
@@ -211,8 +221,8 @@ class Terminal(W.QMainWindow):
         self.telegram=Telegram(self.settings,self.controller,self.journal);self.controller.notify=self.telegram.notify
         self.mode=self.config.get("workspace_mode") or ("LIVE" if self.config["last_profile"].startswith("LIVE|") else "DEMO");self.stop_epoch=0
         self.config=workspace_config(self.config,self.mode)
-        self.events=queue.Queue();self.busy=False;self.polling=False;self.closing=False;self.allow_close=False;self.cancel_restore=False
-        self.status={};self.portfolio=None;self.stats=[];self.logs=[];self.paper={};self.pending_send=False
+        self.events=queue.Queue();self.lab_running=False;self.busy=False;self.polling=False;self.closing=False;self.allow_close=False;self.cancel_restore=False
+        self.status={};self.portfolio=None;self.stats=[];self.logs=[];self.paper={};self.pending_send=False;self.coach_report={};self.coach_observed={};self.telemetry={};self.metadata_at=0
         self.history_rows=[];self.history_key=None;self.history_loading=False;self.history_at=0;self.candles=[];self.chart_at=0;self.portfolio_at=0;self.generation=0;self.page="Overview";self.page_widgets={};self.fields={};self.bound_fields=[]
         self.frame_name=self.config.get("chart_frame","M5");self.last_poll=0;self.active=False;self.signal={};self.reason="بانتظار الربط"
         self.setWindowTitle("GOLD AI  |  Trading Terminal");self.setWindowFlags(C.Qt.Window|C.Qt.FramelessWindowHint)
@@ -347,7 +357,7 @@ class Terminal(W.QMainWindow):
         l.addLayout(metrics)
         middle=hl(spacing=10);chartcard,cl=self.card();chartcard.setSizePolicy(W.QSizePolicy.Expanding,W.QSizePolicy.Expanding)
         cr=hl();cr.addWidget(label("XAUUSDm","section"));self.quote=label("—","accent");cr.addWidget(self.quote);cr.addStretch(1)
-        self.frame_combo=Combo();self.frame_combo.setLayoutDirection(C.Qt.LeftToRight);self.frame_combo.setFixedWidth(108);self.frame_combo.addItems(FRAMES);self.frame_combo.setCurrentText(self.frame_name);self.frame_combo.currentTextChanged.connect(self.set_frame);cr.addWidget(self.frame_combo)
+        self.frame_combo=Combo();self.frame_combo.setLayoutDirection(C.Qt.LeftToRight);self.frame_combo.setFixedWidth(124);self.frame_combo.addItems(FRAMES);self.frame_combo.setCurrentText(self.frame_name);self.frame_combo.currentTextChanged.connect(self.set_frame);cr.addWidget(self.frame_combo)
         cl.addLayout(cr);self.chart=CandleChart();self.chart.frame=self.frame_name
         cfg=self.config;self.chart.count=cfg.get("chart_count",48);self.chart.offset=cfg.get("chart_offset",0);self.chart.overlay=cfg.get("overlay",True);self.chart.viewChanged.connect(self.chart_view)
         cl.addWidget(self.chart,1);tools=hl(spacing=4)
@@ -359,6 +369,7 @@ class Terminal(W.QMainWindow):
         engine.setMinimumWidth(260);engine.setMaximumWidth(322)
         self.engine=label("■ متوقف","section");el.addWidget(self.engine);self.strategy=label("—","accent",True);el.addWidget(self.strategy)
         self.ai_status=label("—","muted",True);el.addWidget(self.ai_status);el.addSpacing(4)
+        self.risk_hint=label("ملف المخاطر —","muted",True);el.addWidget(self.risk_hint)
         self.signal_label=label("بانتظار السوق","section",True);el.addWidget(self.signal_label)
         self.signal_reason=label("بانتظار الربط","muted",True);self.signal_reason.setMinimumHeight(42);self.signal_reason.setMaximumHeight(70);el.addWidget(self.signal_reason)
         self.scan_label=label("آخر فحص —","muted",True);el.addWidget(self.scan_label);el.addStretch(1);self.monitor=label("مراقب الخروج —","muted",True);el.addWidget(self.monitor)
@@ -472,6 +483,8 @@ class Terminal(W.QMainWindow):
                 if isinstance(e,W.QCheckBox):e.setChecked(new)
                 else:e.setText(new)
             item[2]=new
+            derived={"risk_budget","max_daily_loss","max_drawdown_usd","max_loss_streak","max_daily_trades","cooldown_seconds","max_lot","min_reward_risk","risk_equity_pct","strict_mode","scalp_profit_usd","max_hold_seconds","break_even_usd","trailing_start_usd","trailing_distance"}
+            if k in derived:e.setEnabled(self.config.get("risk_preset","custom")=="custom")
     def mark_saved(self,inputs):
         for item in self.bound_fields:
             if item[0] in inputs and item[1] is inputs[item[0]]:
@@ -493,16 +506,52 @@ class Terminal(W.QMainWindow):
             fl.addLayout(row);e=edit(self.config.get(key,""));inputs[key]=e;fl.addWidget(e)
         self.register_fields(inputs)
         if extra:extra(fl,inputs)
+        if save in ("risk","exit"):
+            fl.addWidget(label("القيم اليدوية محفوظة. في الملف التلقائي الحقول المعطلة محسوبة تلقائياً، وتظهر في تبويب الإعدادات التلقائية.","muted",True))
         fl.addWidget(button("حفظ الإعدادات",lambda:self.save_form(inputs,[k for _,k in fields],save),"primary"))
         l.addWidget(f);l.addStretch(1);return self.scroll(w)
     def page_risk(self):
+        presets=W.QWidget();pl=vl(presets,9)
+        f,fl=self.card("الإعدادات التلقائية","اختر ملفاً واحداً. تتغير الحدود مع قيمة الحساب؛ لا يتم رفع اللوت لتعويض الخسائر.")
+        self.preset_buttons={}
+        grid=W.QGridLayout();grid.setSpacing(10)
+        descs={"conservative":"انتقائي · سقف منخفض للمخاطرة","balanced":"اختبار متوازن · سقف أعلى نسبياً","scalp":"فحص سريع · مدة قصيرة للصفقة","adaptive":"Demo · يختار التداول التلقائي + مرشح مختبر","custom":"تحكم يدوي · الاحتفاظ بقيمك السابقة"}
+        for i,k in enumerate((*PROFILES,"custom")):
+            item,il=self.card(PROFILES[k][0] if k in PROFILES else "مخصص",descs[k])
+            row=hl();b=button("اختيار",lambda k=k:self.select_preset(k),"secondary");self.preset_buttons[k]=b;row.addWidget(b,1)
+            row.addWidget(self.help_button("ملف المخاطر",descs[k]+"؛ لا يضمن أرباحاً. أصغر عقد قد يتجاوز الحد، فينتظر المحرك."));il.addLayout(row);grid.addWidget(item,0,i)
+        fl.addLayout(grid);pl.addWidget(f)
+        detail,dl=self.card("الحدود الفعلية لهذا الحساب","القيم تقديرية؛ التنفيذ يعتمد على حساب الوسيط وبيانات السعر الحديثة.")
+        self.preset_preview=label("اربط MT5 لعرض القيم تلقائياً.","section",True);dl.addWidget(self.preset_preview)
+        for title,desc in (
+            ("المخاطرة والعائد","حد خسارة الصفقة محسوب من الأصغر بين الرصيد والسيولة. الهدف مرتبط بمسافة الوقف. لا يقتطع ربحاً ضئيلاً مقابل وقف كبير."),
+            ("حماية اليوم والهامش","حد خسارة وتراجع محقق، عدد دخول وسلسلة خسائر وتهدئة. الهامش لا يزيد على ربع المتاح عند الطلب؛ لا يضمن الانزلاق."),
+            ("إدارة الخروج","SL/TP لدى الوسيط؛ في الملف التلقائي التعادل بعد 1R والوقف المتحرك بعد 1.5R، مع مسافة ATR. الخروج الزمني قد يخسر."),
+            ("التعلم المحلي","التكيفي يعمل مع التداول التلقائي على Demo فقط. لا يغير سقف المخاطرة. عند غياب أدلة كافية ينتظر."),
+            ("حساب حقيقي","الملف ليس توصية مالية. يتطلب تفعيل LIVE محلياً، ولا يسمح للتعلم بتغيير قرارات LIVE تلقائياً.")):
+            row=hl();row.addWidget(label(title,"muted"),1);row.addWidget(self.help_button(title,desc));dl.addLayout(row)
+        pl.addWidget(detail);pl.addStretch(1)
         r=self.form("حدود الدخول","القيم 0 تعطل الحدود الاختيارية فقط. حد المخاطرة والخسارة إلزاميان.",RISK,(("وضع الدقة الصارمة","strict_mode"),("السماح بتشغيل Demo من تيليغرام","remote_demo_enabled"),),save="risk")
         e=self.form("سياسة الإغلاق الذكي","تطبق على المراكز الجديدة؛ أوامر SL/TP لدى الوسيط. الربح المستهدف تقديري.",EXIT,save="exit")
         def calendar(fl,inputs):
             fl.addWidget(button("اختيار ملف JSON",lambda:self.pick(inputs["news_file"],"JSON (*.json)")))
             fl.addWidget(button("فحص تغطية التقويم",lambda:self.verify_calendar(inputs["news_file"].text())))
         s=self.form("الجلسات والأخبار","التقويم ملف مستورد؛ عند انتهاء تغطيته يُمنع الدخول إذا كان الحظر مفعلاً.",SESSION,(("تفعيل توقيت الجلسة","session_enabled"),("حظر الأخبار","news_enabled")),(("ملف التقويم","news_file"),),"session",calendar)
-        return self.tabbed([("حدود المخاطر",r),("إدارة الخروج",e),("الأخبار والجلسات",s)])
+        return self.tabbed([("الإعدادات التلقائية",self.scroll(presets)),("حدود المخاطر",r),("إدارة الخروج",e),("الأخبار والجلسات",s)])
+    def select_preset(self,key):
+        if not self.verified() or self.busy:self.toast("اربط الحساب أولاً",True);return
+        if self.mode=="LIVE" and key=="adaptive":self.toast("التعلم التكيفي خاص بالتجريبي",True);return
+        if self.mode=="LIVE" and not self.confirm("LIVE","حفظ ملف مخاطر لهذا الحساب الحقيقي؟ سيتوقف الدخول حتى تشغيله يدوياً."):return
+        identity=self.status["identity"];mode=self.mode
+        def job():
+            if self.bridge.snapshot()["identity"]!=identity:raise BridgeError("تغير الحساب")
+            if mode=="LIVE":self.controller.set_enabled(False)
+            # If custom fields have never been configured, do not arm an invalid profile.
+            if key=="custom" and not risk_config_valid(self.settings.snapshot()):self.controller.set_enabled(False)
+            self.controller.apply_settings({"risk_preset":key,**({"school":"LocalAuto"} if key=="adaptive" else {})})
+        self.submit("حفظ ملف المخاطر",job,lambda _:self.toast("تم حفظ ملف المخاطر"))
+
+
     def page_analytics(self):
         st=W.QWidget();sl=vl(st,9);f,fl=self.card("ذاكرة النتائج","نتائج المراكز المؤكدة محلياً؛ السجل القديم يؤرخ وقت اكتشاف الإغلاق. ترتيب التعلم بعد 20 صفقة.")
         sf=hl();self.stats_period=self.period_controls(sf,"all",self.render);self.stats_kind=self.combo([("كل الأنواع","all"),("محلي","local"),("AI","ai"),("سابق / غير معروف","unknown")]);self.stats_sort=self.combo([("حسب الصافي","net"),("حسب العدد","count"),("حسب نسبة الفوز","rate")],"net");sf.addWidget(self.stats_kind);sf.addWidget(self.stats_sort);fl.addLayout(sf)
@@ -517,7 +566,22 @@ class Terminal(W.QMainWindow):
             self.controls(fl,[("بدء Paper",lambda:self.trade_job("بدء Paper",self.controller.start_paper),"primary"),
               ("إيقاف Paper",lambda:self.submit("إيقاف Paper",self.controller.stop_paper),"secondary"),("إغلاق المحاكاة",lambda:self.submit("إغلاق Paper",lambda:self.controller.stop_paper(True)),"danger")])
         lab=self.form("مختبر التداول","Paper محاكاة فقط، لا ترسل أوامر إلى الوسيط.",LAB,save="lab",extra=labextra)
-        return self.tabbed([("نتائج التداول",st),("مختبر ومحاكاة",lab)])
+        cw=W.QWidget();cl=vl(cw,9);card,co=self.card("التدريب والتعلم المحلي","DEMO فقط · 8 قواعد · 50% تدريب / 25% تحقق / 25% اختبار نهائي")
+        rr=hl();self.coach_state=label("لم يبدأ التدريب","accent",True);rr.addWidget(self.coach_state,1);rr.addWidget(self.help_button("كيف يتعلم؟","اختيار المرشح من التدريب والتحقق ثم اختبار مستقل. نتائج الصفقات المؤكدة قد تحظر المرشح السلبي؛ لا توجد زيادة للمخاطر. نموذج شموع تقريبي، وليس تدريب ذكاء اصطناعي عميق."));co.addLayout(rr)
+        self.coach_button=button("تدريب من تاريخ MT5 · حتى 14 يوماً",self.train_coach,"primary");co.addWidget(self.coach_button)
+        self.coach_auto=W.QCheckBox("إعادة التدريب التلقائي يومياً عند اختيار الملف التكيفي");self.coach_auto.setChecked(self.config.get("coach_auto",True));self.coach_auto.clicked.connect(self.save_coach_auto);co.addWidget(self.coach_auto)
+        self.coach_note=label("لا توجد نتائج تدريب للحساب","muted",True);co.addWidget(self.coach_note)
+        self.coach_table=table(["الاستراتيجية","تدريب (صافي)","تحقق (صافي)","اختبار مستقل","نتائج فعلية","تجاوزات تقديرية","حالة"]);co.addWidget(self.coach_table,1)
+        cl.addWidget(card,1)
+        return self.tabbed([("نتائج التداول",st),("مختبر ومحاكاة",lab),("التدريب والتعلم",cw)])
+    def train_coach(self):
+        if not self.verified() or self.mode!="DEMO":self.toast("التدريب على حساب تجريبي متصل فقط",True);return
+        if self.lab_running:self.toast("اختبار محلي قيد التنفيذ");return
+        self.submit("بدء التدريب",lambda:self.controller.train(),lambda _:self.toast("التدريب يعمل في الخلفية"))
+    def save_coach_auto(self,checked):
+        if not self.verified() or self.mode!="DEMO":self.toast("إعداد خاص بالحساب التجريبي",True);return
+        self.submit("حفظ التدريب التلقائي",lambda:self.controller.apply_settings({"coach_auto":bool(checked)}))
+
     def page_account(self):
         a=W.QWidget();al=vl(a,9);f,fl=self.card("ربط حساب "+self.mode,"تتحقق المنصة من النوع الحقيقي عبر MT5، وليس اسم السيرفر.")
         self.account_detail=label("غير متصل","accent",True);fl.addWidget(self.account_detail)
@@ -548,7 +612,7 @@ class Terminal(W.QMainWindow):
         self.diag= W.QPlainTextEdit();self.diag.setReadOnly(True);self.diag.setPlainText("اضغط بدء الفحص.");fl.addWidget(self.diag,1)
         self.controls(fl,[("فحص شامل",lambda:self.diagnostics(False),"primary"),("اختبار النموذج",lambda:self.diagnostics(True),"secondary"),("فحص المفتاح",self.key_test,"secondary"),("إعادة الربط",lambda:self.navigate("Account"),"secondary")]);dl.addWidget(f,1)
         a=W.QWidget();al=vl(a,9);af,afl=self.card("سجل القرارات والأحداث","سجل محلي تشخيصي مشترك؛ نتائج التداول والمراكز خاصة بالحساب.")
-        lf=hl();self.log_filter=self.combo([("كل الأحداث","all")]+[(k,k) for k in ("SIGNAL","ORDER","CLOSE","INFO","WARN","ERROR","AI")]);self.log_period=self.period_controls(lf,"all",self.render);self.log_search=self.search("بحث في آخر 1000 حدث");lf.addWidget(self.log_filter);lf.addWidget(self.log_search,1);afl.addLayout(lf)
+        lf=hl();self.log_filter=self.combo([("كل الأحداث","all")]+[(k,k) for k in ("SIGNAL","ORDER","CLOSE","LEARN","INFO","WARN","ERROR","AI")]);self.log_period=self.period_controls(lf,"all",self.render);self.log_search=self.search("بحث في آخر 1000 حدث");lf.addWidget(self.log_filter);lf.addWidget(self.log_search,1);afl.addLayout(lf)
         self.log_filter.currentIndexChanged.connect(lambda _:self.render());self.log_search.textChanged.connect(lambda _:self.render())
         self.log_table=table(["UTC","النوع","التفاصيل"]);self.log_table.horizontalHeader().setSectionResizeMode(0,W.QHeaderView.ResizeToContents);self.log_table.horizontalHeader().setSectionResizeMode(1,W.QHeaderView.ResizeToContents)
         self.log_table.cellDoubleClicked.connect(lambda r,c:W.QMessageBox.information(self,"تفاصيل الحدث",self.log_table.item(r,2).text()))
@@ -582,12 +646,19 @@ class Terminal(W.QMainWindow):
                     self.render()
                 except Exception:pass
                 continue
+            if kind=="lab_result":
+                self.lab_running=False
+                if gen!=self.generation:continue
+                if cb:cb(data)
+                else:self.toast(str(data),True)
+                continue
             if kind=="closed":self.allow_close=True;self.close();return
             if kind=="poll":
                 self.polling=False
                 if gen!=self.generation:continue
                 self.config=workspace_config(cfg,self.mode)
-                self.status,self.portfolio,self.stats,self.logs,self.paper,self.pending_send,self.active,self.signal,self.reason,chart,frame,ca,pa=data
+                self.status,self.portfolio,self.stats,self.logs,self.paper,self.pending_send,self.active,self.signal,self.reason,chart,frame,ca,pa,self.coach_report,self.coach_observed,latency,self.metadata_at=data
+                self.telemetry={"mt5_ms":latency}
                 self.portfolio_at=pa
                 if frame==self.frame_name:self.candles=chart;self.chart_at=ca
                 self.render();continue
@@ -616,12 +687,16 @@ class Terminal(W.QMainWindow):
         chart=self.candles;port=self.portfolio;ca=self.chart_at;pa=self.portfolio_at;old=self.status.get("identity")
         chart_due=self.page=="Overview" and time.monotonic()-ca>=4
         portfolio_due=time.monotonic()-pa>=5
+        metadata_due=time.monotonic()-self.metadata_at>=5
+        page=self.page;old_stats=self.stats;old_logs=self.logs;old_report=self.coach_report;old_observed=self.coach_observed
         def work():
             try:
                 cfg=self.settings.snapshot();s={};stats=[];pending=False;p=port;ch=chart;cat=ca;pat=pa
+                report={};observed={};logs=old_logs;started=time.monotonic()
                 try:s=self.bridge.snapshot()
                 except Exception:
                     if self.controller.status()[0] and not self.bridge.connected:self.controller.wake.set()
+                latency=round((time.monotonic()-started)*1000)
                 if not s or s["identity"].split("|")[0]!=mode:
                     s={};p=None;ch=[];cat=pat=0
                 else:
@@ -631,7 +706,7 @@ class Terminal(W.QMainWindow):
                     if changed or portfolio_due:
                         try:
                             with self.bridge.lock:
-                                if self.bridge.snapshot()["identity"]!=s["identity"]:raise BridgeError("تغير الحساب")
+                                if self.bridge.identity!=s["identity"]:raise BridgeError("تغير الحساب")
                                 p=self.bridge.portfolio();pat=time.monotonic()
                             for d in self.journal.new_exits(key,p["exits"]):
                                 msg=f"إغلاق {mode} #{d['ticket']} | صافي عملية الإغلاق {d['profit']:+.2f} USD"
@@ -640,18 +715,21 @@ class Terminal(W.QMainWindow):
                     if changed or chart_due:
                         try:
                             with self.bridge.lock:
-                                if self.bridge.snapshot()["identity"]!=s["identity"]:raise BridgeError("تغير الحساب")
+                                if self.bridge.identity!=s["identity"]:raise BridgeError("تغير الحساب")
                                 ch=self.bridge.chart(frame,240);cat=time.monotonic()
                         except Exception:ch=[]
-                    stats=self.journal.results(key)
+                    if changed or metadata_due:
+                        stats=self.journal.results(key);report=self.journal.coach_report(s["identity"]);observed=losses_by_school(self.journal.coach_outcomes(key,s["identity"]))
+                    else:stats=old_stats;report=old_report;observed=old_observed
                     # Verify identity again after multi-call snapshot.
                     if s["identity"]!=self.bridge.identity or not self.bridge.connected:s={};p=None;ch=[];stats=[];cat=pat=0
-                data=(s,p,stats,self.journal.recent(1000),self.controller.paper_status(),pending,*self.controller.status(),self.controller.state_reason,ch,frame,cat,pat)
+                if metadata_due:logs=self.journal.recent(1000)
+                data=(s,p,stats,logs,self.controller.paper_status(),pending,*self.controller.status(),self.controller.state_reason,ch,frame,cat,pat,report,observed,latency,time.monotonic() if metadata_due else self.metadata_at)
                 self.events.put(("poll",gen,data,None,cfg))
             except Exception:self.events.put(("poll_error",gen,None,None,{}))
         threading.Thread(target=work,daemon=True).start()
     def force_poll(self):
-        self.chart_at=self.portfolio_at=0
+        self.chart_at=self.portfolio_at=self.metadata_at=0
         if not self.testing:self.poll()
     def verified(self):return bool(self.status and self.bridge.connected and self.status.get("identity")==self.bridge.identity and self.mode==self.status["identity"].split("|")[0])
     def ready(self):
@@ -694,6 +772,8 @@ class Terminal(W.QMainWindow):
             self.chart_info.setText((f"ATR {atr(self.candles) or 0:.2f} · {fmt_time(self.candles[-1]['time'])} UTC") if self.candles and s else "شموع مغلقة • UTC")
             name,_,typ=CATALOG.get(c["school"],CATALOG["ICT"]);self.strategy.setText(name)
             self.ai_status.setText(typ+" • "+(c["model"] if requires_ai(c["school"]) else "لا استهلاك AI"));self.ai_status.setStyleSheet("color:"+ (RED if requires_ai(c["school"]) else GREEN))
+            preset=c.get("risk_preset","custom")
+            self.risk_hint.setText("المخاطر: "+(PROFILES[preset][0] if preset in PROFILES else "مخصص")+" · قراءة MT5 "+str(self.telemetry.get("mt5_ms","—"))+" ms")
             self.manual_note.setText("تأكيد محلي • "+self.mode)
         if self.page=="Strategies" and "Strategies" in self.page_widgets:
             self.school_label.setText(CATALOG.get(c["school"],CATALOG["ICT"])[0] if s else "اربط الحساب لتعديل الاستراتيجية")
@@ -702,7 +782,23 @@ class Terminal(W.QMainWindow):
             rows(self.pos_table,[(d["ticket"],d["side"],d["volume"],f"{d['price']:.2f}",f"{d['sl']:.2f}",f"{d['tp']:.2f}",f"{d['profit']:+.2f}") for d in (p["positions"] if p else []) if match(d,self.pos_side.currentData(),self.pos_result.currentData(),self.pos_search.text().strip())])
             rows(self.exit_table,[(d["ticket"],fmt_time(d["time"]),d.get("side","—"),d.get("school","unknown"),d["volume"],f"{d['price']:.2f}",f"{d['profit']:+.2f}") for d in (self.history_rows if s else []) if match(d,self.history_side.currentData(),self.history_result.currentData(),self.history_search.text().strip(),self.history_school.currentData())][:2000])
             self.exit_table.setToolTip("يعرض حتى 2000 نتيجة مطابقة؛ ضيّق الفترة أو البحث للمزيد.")
+        if self.page=="Risk" and "Risk" in self.page_widgets:
+            preset=c.get("risk_preset","custom")
+            for key,btn in self.preset_buttons.items():
+                btn.setText("✓ محدد" if key==preset else "اختيار");btn.setEnabled(bool(s) and not self.busy and key!=preset and not (self.mode=="LIVE" and key=="adaptive"))
+            try:
+                ec=effective(c,s)
+                self.preset_preview.setText(f"المخاطرة لكل صفقة: {ec['risk_budget']:.2f} USD | خسارة اليوم: {ec['max_daily_loss']:.2f} USD | حد اللوت: {ec['max_lot']:g}\nحد التراجع: {ec.get('max_drawdown_usd',0):.2f} USD | أدنى عائد / مخاطرة: {ec['min_reward_risk']:g} | التهدئة: {ec['cooldown_seconds']} ثانية\nمدة الصفقة القصوى: {ec['max_hold_seconds']} ثانية | حد الدخول: {ec['max_daily_trades']} / اليوم" if s else "اربط MT5 لعرض القيم")
+            except (ValueError,TypeError):self.preset_preview.setText("قيمة الحساب غير متاحة؛ لا تدخل آلياً.")
         if self.page=="Analytics" and "Analytics" in self.page_widgets:
+            self.coach_state.setText(self.controller.coach_status if self.mode=="DEMO" else "التدريب التكيفي غير متاح على LIVE")
+            self.coach_button.setEnabled(bool(s) and self.mode=="DEMO" and not self.controller.coach_lock.locked() and not self.lab_running and not self.busy)
+            self.coach_auto.setEnabled(bool(s) and self.mode=="DEMO" and not self.busy)
+            self.coach_auto.setChecked(bool(c.get("coach_auto",True)))
+            report=self.coach_report
+            self.coach_note.setText(f"{report.get('bars',0)} شمعة M1 · المرشح المقبول: {report.get('accepted') or 'لا يوجد'}\n{report.get('method','لا توجد نتائج تدريب لهذا الحساب')}")
+            def brief(x):return f"{x['trades']} | {x['net']:+.2f}"
+            rows(self.coach_table,[(r["school"],brief(r["train"]),brief(r["validation"]),brief(r["forward"]),f"{self.coach_observed.get(r['school'],{}).get('count',0)} | {self.coach_observed.get(r['school'],{}).get('net',0):+.2f}", str(self.coach_observed.get(r["school"],{}).get("risk_overruns",0)), "محجوب بنتائج فعلية" if self.coach_observed.get(r["school"],{}).get("blocked") else "اجتاز" if r["school"]==report.get("accepted") else "غير معتمد") for r in report.get("reports",[])])
             try:
                 a,b=self.period_bounds(self.stats_period);kind=self.stats_kind.currentData();school=self.stats_school.currentData()
                 stats=summarize([d for d in (self.stats if s else []) if a.timestamp()<=d["time"]<=b.timestamp() and (school=="all" or school==d["school"]) and (kind=="all" or kind=="ai" and d.get("source")=="ai" or kind=="local" and d.get("source")=="local" or kind=="unknown" and d.get("source")=="unknown")])
@@ -759,7 +855,7 @@ class Terminal(W.QMainWindow):
             self.toast("اربط حساب "+m+" للتحقق من نوعه")
         self.submit("تبديل مساحة التداول",job,done);self.mode_buttons()
     def clear_data(self):
-        self.status={};self.candles=[];self.portfolio=None;self.stats=[];self.paper={};self.pending_send=False
+        self.status={};self.candles=[];self.portfolio=None;self.stats=[];self.paper={};self.pending_send=False;self.coach_report={};self.coach_observed={};self.metadata_at=0;self.telemetry={}
         self.history_rows=[];self.history_key=None;self.history_at=0;self.chart_at=self.portfolio_at=0;self.active=False;self.signal={};self.reason="بانتظار الربط"
     def attach(self,login,password,server,path,mode,restore=False):
         with self.controller.config_lock:
@@ -773,6 +869,8 @@ class Terminal(W.QMainWindow):
                     if identity.split("|")[0]!=mode:raise BridgeError("نوع الحساب في MT5 لا يطابق المساحة المختارة. اختر النوع الصحيح.")
                     if restore and identity!=c["last_profile"]:raise BridgeError("تغيّر الحساب. اربطه يدوياً.")
                     self.settings.select(identity,not r["demo"])
+                    self.controller.coach_next=0
+                    self.controller.coach_status="لم يبدأ التدريب لهذا الحساب"
                     self.settings.save({"workspace_mode":mode,"terminal_path":path,"bookmarks":{**c["bookmarks"],mode:{"login":r["login"],"server":r["server"]}}})
                 except Exception:self.bridge.disconnect();raise
             if restore and not self.cancel_restore and r["demo"] and c["restore_demo"] and c["resume_id"]==identity:
@@ -909,6 +1007,7 @@ class Terminal(W.QMainWindow):
         try:
             data={}
             for k,e in inputs.items():
+                if not e.isEnabled():continue
                 if k in numeric:
                     v=num(e.text())
                     if not math.isfinite(v) or v<0 or (k in INTS and v!=int(v)):raise ValueError("قيمة غير صالحة: "+k)
@@ -917,6 +1016,7 @@ class Terminal(W.QMainWindow):
             cfg={**self.config,**data}
             if kind in ("risk","exit","session"):
                 if kind!="risk" and not (cfg["risk_budget"] and cfg["max_daily_loss"]):cfg.update(risk_budget=1,max_daily_loss=1)
+                cfg=effective(cfg,self.status)
                 if not risk_config_valid(cfg):raise ValueError("تحقق من حدود المخاطر والأرقام ومسافة الوقف.")
             if kind=="lab" and not 1<=data["days"]<=14:raise ValueError("اختر 1–14 يوماً")
         except (ValueError,TypeError,OverflowError) as exc:self.toast(str(exc),True);return
@@ -959,11 +1059,24 @@ class Terminal(W.QMainWindow):
             d={k:num(e.text()) for k,e in inputs.items()};days=int(d["days"])
             if not 1<=days<=14 or days!=d["days"] or any(not math.isfinite(v) or v<0 for v in d.values()):raise ValueError()
         except (ValueError,OverflowError):self.toast("قيم الاختبار غير صالحة",True);return
-        cfg={**self.config,"paper_fee_usd":d["paper_fee_usd"]}
-        def job():return backtest(self.bridge.historical(days),cfg,self.bridge.contract(),cfg["school"],d["spread"],d["slippage"])
+        try:cfg=effective({**self.config,"paper_fee_usd":d["paper_fee_usd"]},self.status)
+        except (ValueError,TypeError) as exc:self.toast(str(exc),True);return
+        identity=self.status["identity"]
+        def cancelled():return self.closing or self.bridge.identity!=identity or not self.bridge.connected
+        def job():
+            if cancelled():raise BridgeError("تغير الحساب")
+            contract=self.bridge.contract();frames=self.bridge.historical(days)
+            if cancelled():raise BridgeError("تغير الحساب")
+            return backtest(frames,cfg,contract,cfg["school"],d["spread"],d["slippage"],cancel=cancelled)
         def done(r):
             self.backtest_text.setText(r["school"]+" | "+str(r["bars"])+" M1\n"+"\n".join(f"{n}: {r[k]['trades']} صفقة | {r[k]['wins']} رابحة | {r[k]['net']:+.2f} USD | تراجع {r[k]['drawdown']:.2f}" for n,k in (("70% الأولى","train"),("30% الأخيرة","forward")))+"\n"+r["method"])
-        self.submit("اختبار تاريخي",job,done)
+        if self.lab_running or self.controller.coach_lock.locked():self.toast("اختبار محلي قيد التنفيذ");return
+        self.lab_running=True;gen=self.generation
+        self.backtest_text.setText("جارٍ جلب البيانات والمحاكاة في الخلفية…")
+        def worker():
+            try:self.events.put(("lab_result",gen,job(),done,{}))
+            except Exception as exc:self.events.put(("lab_result",gen,str(exc),None,{}))
+        threading.Thread(target=worker,daemon=True).start()
     def verify_calendar(self,path):
         self.submit("فحص التقويم",lambda:read_calendar(path),lambda r:self.toast(f"{r['source']} | {len(r['events'])} حدث | {fmt_time(r['end'])} UTC"))
     def key_test(self):
@@ -1022,7 +1135,7 @@ def ui_test(path,app):
             for mode in ("DEMO","LIVE"):
                 window.mode=mode;window.bridge.live=mode=="LIVE";window.bridge.identity=mode+"|Exness-Test|123456"
                 window.status={"identity":window.bridge.identity,"login":"123456","server":"Exness-Test","demo":mode=="DEMO","balance":104.24,"equity":104.24,"currency":"USD","positions":0,"bid":3588.52,"ask":3588.72,"quote_time":int(time.time()),"trade_allowed":True}
-                window.portfolio={"daily":{"net":5.09},"positions":[{"ticket":234,"side":"BUY","volume":.01,"price":3588.5,"sl":3587.5,"tp":3590.5,"profit":.5}],"exits":[]};window.config["school"]="Reversal";window.reason="يراقب السوق" if mode=="DEMO" else "الحساب الحقيقي مقفل";window.active=mode=="DEMO";window.signal={"action":"WAIT","reason":"بانتظار إشارة مكتملة حسب قواعد الاستراتيجية"}
+                window.portfolio={"daily":{"net":5.09},"positions":[{"ticket":234,"side":"BUY","volume":.01,"price":3588.5,"sl":3587.5,"tp":3590.5,"profit":.5}],"exits":[]};window.config["school"]="Reversal";window.config["risk_preset"]="conservative" if mode=="DEMO" else "custom";window.reason="يراقب السوق" if mode=="DEMO" else "الحساب الحقيقي مقفل";window.active=mode=="DEMO";window.signal={"action":"WAIT","reason":"بانتظار إشارة مكتملة حسب قواعد الاستراتيجية"}
                 now=int(time.time());data=[];last=3586.
                 for i in range(120):
                     close=3586+math.sin(i*.22)*2.5+math.sin(i*.87)*.8+i*.018
@@ -1055,6 +1168,16 @@ def ui_test(path,app):
                                 window.school_filter.setCurrentIndex(window.school_filter.findData("ai"));assert not window.school_cards["LocalAuto"].isVisible() and window.school_cards["SmartAuto"].isVisible()
                                 window.school_filter.setCurrentIndex(0)
                             window.grab().save(str(preview/f"{mode.lower()}-{page.lower()}.png"))
+                            if page=="Risk":
+                                tabs=window.page_widgets[page]
+                                for idx in range(tabs.count()):
+                                    tabs.setCurrentIndex(idx);app.processEvents()
+                                    assert tabs.currentWidget().height()>250
+                                tabs.setCurrentIndex(0)
+                            elif page=="Analytics":
+                                tabs=window.page_widgets[page];tabs.setCurrentIndex(2);app.processEvents()
+                                assert window.coach_table.height()>150
+                                window.grab().save(str(preview/f"{mode.lower()}-coach.png"));tabs.setCurrentIndex(0)
                 assert not window.bridge.permit
             window.showFullScreen();app.processEvents();assert window.isFullScreen()
             window.showNormal();app.processEvents()

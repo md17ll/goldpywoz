@@ -46,12 +46,12 @@ def atr(candles, period=14):
     value=sum(values[-period:])/period
     return value if positive(value) else None
 
-def trade_levels(action, price, distance, min_distance, digits):
+def trade_levels(action, price, distance, min_distance, digits, rr=2):
     if action not in ("BUY","SELL") or not all(positive(x) for x in (price,distance)): return None
     distance=max(distance,min_distance)
     direction=1 if action=="BUY" else -1
     sl=round(price-direction*distance,digits)
-    tp=round(price+direction*2*distance,digits)
+    tp=round(price+direction*rr*distance,digits)
     if min(sl,tp)<=0 or (price-sl)*direction<=0 or (tp-price)*direction<=0: return None
     return sl,tp
 

@@ -1,6 +1,7 @@
 """Windows-only official MetaTrader 5 adapter: no fabricated status, quotes, or P&L."""
 import threading, time, math, datetime
 from market_guard import entry_guard
+from presets import effective, exit_policy
 from risk_manager import calculate_volume, trade_levels, atr, risk_config_valid, positive, strict_volume
 
 SYMBOL="XAUUSDm"
@@ -26,6 +27,7 @@ class GoldMT5Connector:
         self.recovery=None
         self.last_recovery=0.0
         self.identity="";self.live=False;self.permit=None
+        self._bar_cache={};self._chart_cache={};self._history_cache=None
     def account_key(self):
         return self.identity if self.live else str(self.expected_login)
     def authorize_live(self,identity):
@@ -47,6 +49,7 @@ class GoldMT5Connector:
             self.expected_login=None
             if not recovering: self.recovery=None;self.permit=None
             self.api.shutdown()
+            self._bar_cache.clear();self._chart_cache.clear();self._history_cache=None
             kw={"timeout":15000}
             if login:
                 kw.update(login=int(login))
@@ -121,9 +124,14 @@ class GoldMT5Connector:
             api=self.api
             frames={}
             for name in ("M1","M5","M15","H1"):
+                duration={"M1":60,"M5":300,"M15":900,"H1":3600}[name]
+                stamp=time.time();cached=self._bar_cache.get(name)
+                if cached and cached[0]==self.identity and stamp//duration==cached[1] and 0<=stamp-cached[2]<min(duration,15 if name=="M1" else 60):
+                    frames[name]=cached[3];continue
                 rows=api.copy_rates_from_pos(SYMBOL,getattr(api,"TIMEFRAME_"+name),1,60)
                 if rows is None or len(rows)<20: raise BridgeError("Insufficient candle history: "+name)
                 frames[name]=[{k:int(row[k]) if k in ("time","tick_volume") else float(row[k]) for k in ("time","open","high","low","close","tick_volume")} for row in rows]
+                self._bar_cache[name]=(self.identity,stamp//duration,stamp,frames[name])
             tick=api.symbol_info_tick(SYMBOL)
             if not tick or not positive(tick.bid) or not positive(tick.ask) or tick.ask<tick.bid or not 0<=time.time()-tick.time<=30:
                 raise BridgeError("Quote unavailable or stale.")
@@ -192,9 +200,14 @@ class GoldMT5Connector:
                                 "volume":float(p.volume),"price":float(p.price_open),"sl":float(p.sl),"tp":float(p.tp),
                                 "profit":float(p.profit),"time":int(p.time)})
             now=datetime.datetime.now(datetime.timezone.utc)
-            deals=api.history_deals_get(now-datetime.timedelta(days=7),now)
-            if deals is None: raise BridgeError("Deal history unavailable.")
-            exits=self._exit_rows(deals)
+            cache=self._history_cache
+            if cache and cache[0]==self.identity and time.monotonic()-cache[1]<20:
+                exits=cache[2]
+            else:
+                deals=api.history_deals_get(now-datetime.timedelta(days=7),now)
+                if deals is None: raise BridgeError("Deal history unavailable.")
+                exits=self._exit_rows(deals)
+                self._history_cache=(self.identity,time.monotonic(),exits)
             return {"positions":current,"exits":exits[:100],"daily":self.daily_pnl()}
     def _exit_rows(self,deals):
         api=self.api;exits=[]
@@ -217,25 +230,35 @@ class GoldMT5Connector:
         with self.lock:
             self._account()
             if frame not in ("M1","M5","M15","M30","H1","H4"):raise BridgeError("Invalid timeframe.")
-            rows=self.api.copy_rates_from_pos(SYMBOL,getattr(self.api,"TIMEFRAME_"+frame),1,min(240,max(2,int(count))))
+            size=min(240,max(2,int(count)));stamp=time.time()
+            duration={"M1":60,"M5":300,"M15":900,"M30":1800,"H1":3600,"H4":14400}[frame]
+            cache=self._chart_cache.get((frame,size))
+            if cache and cache[0]==self.identity and stamp//duration==cache[1] and 0<=stamp-cache[2]<min(duration,15 if frame=="M1" else 60):
+                return cache[3]
+            rows=self.api.copy_rates_from_pos(SYMBOL,getattr(self.api,"TIMEFRAME_"+frame),1,size)
             if rows is None or len(rows)<2: return []
             result=[]
             for row in rows:
                 candle={k:float(row[k]) for k in ("open","high","low","close")}
                 candle["time"]=int(row["time"]);candle["tick_volume"]=int(row["tick_volume"])
                 if all(math.isfinite(x) and x>0 for x in candle.values()) and candle["high"]>=max(candle["open"],candle["close"],candle["low"]) and candle["low"]<=min(candle["open"],candle["close"]): result.append(candle)
+            if len(self._chart_cache)>=16:self._chart_cache.clear()
+            self._chart_cache[(frame,size)]=(self.identity,stamp//duration,stamp,result)
             return result
+    def effective_config(self,config,snapshot=None):
+        if config.get("risk_preset","custom")=="custom":return dict(config)
+        try:return effective(config,snapshot or self.snapshot())
+        except (ValueError,TypeError) as exc:raise BridgeError(str(exc)) from exc
     def auto_gate(self, config):
         """Check execution eligibility before spending credits on automatic analysis."""
         with self.lock:
             a,t=self._account()
-            if not self.eligible(a) or a.currency!="USD" or not self.snapshot()["trade_allowed"]:
+            if not self.eligible(a) or a.currency!="USD" or not (a.trade_allowed and a.trade_expert and t.trade_allowed and not t.tradeapi_disabled):
                 raise BridgeError("تحقق من تفعيل الحساب وصلاحية التداول الآلي وعملة USD")
+            config=self.effective_config(config,{"balance":a.balance,"equity":a.equity})
             if not risk_config_valid(config): raise BridgeError("Invalid risk configuration.")
             guard=entry_guard(config)
             if guard:return guard
-            pnl,blocked=self._limits(config)
-            if blocked: return blocked
             positions=self.api.positions_get(symbol=SYMBOL)
             orders=self.api.orders_get(symbol=SYMBOL)
             if positions is None or orders is None: raise BridgeError("Position/order state unavailable.")
@@ -244,7 +267,8 @@ class GoldMT5Connector:
             if not tick or not positive(tick.bid) or not positive(tick.ask) or tick.ask<tick.bid or not 0<=time.time()-tick.time<=30:
                 return "لا يوجد سعر حديث صالح؛ انتظار السوق."
             if tick.ask-tick.bid>config["max_spread"]: return "السبريد يتجاوز الحد؛ لا طلب AI جديد."
-            return ""
+            pnl,blocked=self._limits(config)
+            return blocked or ""
     def execute_demo(self, action, market, config, journal, allowed=lambda: True):
         """One demo-only order; validate independently, never retry uncertain execution."""
         with self.lock:
@@ -252,7 +276,8 @@ class GoldMT5Connector:
             a,t=self._account()
             if not self.eligible(a):raise BridgeError("Real-account execution locked.")
             if a.currency!="USD": raise BridgeError("Risk controls require USD account currency.")
-            if not self.snapshot()["trade_allowed"]: raise BridgeError("Enable Algo Trading and Python API access in MT5.")
+            if not (a.trade_allowed and a.trade_expert and t.trade_allowed and not t.tradeapi_disabled): raise BridgeError("Enable Algo Trading and Python API access in MT5.")
+            config=self.effective_config(config,{"balance":a.balance,"equity":a.equity})
             if not risk_config_valid(config): raise BridgeError("Set explicit positive risk and loss limits before trading.")
             guard=entry_guard(config)
             if guard:raise BridgeError(guard)
@@ -271,14 +296,20 @@ class GoldMT5Connector:
             if volatility is None: raise BridgeError("Insufficient volatility data.")
             order_type=api.ORDER_TYPE_BUY if action=="BUY" else api.ORDER_TYPE_SELL
             price=float(tick.ask if action=="BUY" else tick.bid)
-            levels=trade_levels(action,price,volatility*(1.0 if market.get("scalp") else 1.5),(info.trade_stops_level+2)*info.point+float(tick.ask-tick.bid),info.digits)
+            levels=trade_levels(action,price,volatility*config.get("atr_stop_mult",1.0 if market.get("scalp") else 1.5),(info.trade_stops_level+2)*info.point+float(tick.ask-tick.bid),info.digits,config.get("target_rr",2))
             if not levels: raise BridgeError("Invalid stop levels.")
             sl,tp=levels
             loss=api.order_calc_profit(order_type,SYMBOL,1.0,price,sl)
             if loss is None or not math.isfinite(loss) or loss>=0: raise BridgeError("Broker risk calculation failed.")
             budget=min(config["risk_budget"],config["max_daily_loss"]+pnl)
+            if config.get("risk_equity_pct",0):
+                budget=min(budget,a.equity*config["risk_equity_pct"]/100)
+            if config.get("risk_preset","custom")!="custom":
+                # Never reuse profits to expand the per-trade ceiling.
+                daily=self.daily_pnl()
+                budget=min(budget,config["max_drawdown_usd"]-daily["drawdown"])
             volume=calculate_volume(budget,abs(loss),info.volume_min,info.volume_max,info.volume_step,config["max_lot"])
-            if volume is None: raise BridgeError("Minimum lot exceeds risk limit.")
+            if volume is None: raise BridgeError(f"أصغر عقد {info.volume_min:g} يحتاج مخاطرة {abs(loss)*info.volume_min:.2f} USD؛ المتاح {budget:.2f} USD. انتظار.")
             desired=market.get("manual_lot",0)
             if desired:
                 from risk_manager import floor_volume
@@ -296,8 +327,13 @@ class GoldMT5Connector:
                 reward=api.order_calc_profit(order_type,SYMBOL,1.0,worst_entry,worst_target)
                 if adverse is None or reward is None or not math.isfinite(adverse) or not math.isfinite(reward) or adverse>=0 or reward<=0:raise BridgeError("تعذر حساب تقدير المخاطرة والعائد.")
                 plan=strict_volume(config,budget,abs(adverse),reward,info.volume_min,info.volume_max,info.volume_step,config["max_lot"],getattr(a,"equity",None),desired=desired)
-                if plan is None:raise BridgeError("حماية الدقة: حجم العقد الأدنى أو الهدف لا يحقق حد المخاطرة/العائد بعد احتياط التكلفة.")
+                if plan is None:raise BridgeError(f"حماية الدقة: مخاطرة أصغر عقد بعد الاحتياط {abs(adverse)*info.volume_min+config.get('exit_fee_buffer_usd',0):.2f} USD؛ السقف {budget:.2f} USD، أو العائد غير كافٍ.")
                 volume,risk,reward=plan;estimates={"risk_estimate":risk,"reward_estimate":reward}
+                estimates["policy"]=exit_policy(config,risk,volatility)
+            if config.get("margin_fraction"):
+                margin=api.order_calc_margin(order_type,SYMBOL,volume,price) if hasattr(api,"order_calc_margin") else None
+                if not positive(margin) or not positive(getattr(a,"margin_free",None)) or margin>a.margin_free*config["margin_fraction"]:
+                    raise BridgeError("حماية الهامش: الهامش غير متاح أو يتجاوز حد الملف.")
             fill=api.ORDER_FILLING_FOK if info.filling_mode & 1 else api.ORDER_FILLING_IOC if info.filling_mode & 2 else api.ORDER_FILLING_RETURN
             req={"action":api.TRADE_ACTION_DEAL,"symbol":SYMBOL,"volume":volume,"type":order_type,
                  "price":price,"sl":sl,"tp":tp,"deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"comment":"GoldAI order",
@@ -312,12 +348,18 @@ class GoldMT5Connector:
                 raise BridgeError("Demo account or trade permission changed before submission.")
             positions=api.positions_get(symbol=SYMBOL);orders=api.orders_get(symbol=SYMBOL)
             if positions is None or orders is None or positions or orders:raise BridgeError("Position/order state changed before submission.")
+            if config.get("risk_preset","custom")!="custom":
+                latest=self.effective_config(config,{"balance":fresh.balance,"equity":fresh.equity})
+                if estimates.get("risk_estimate",float("inf"))>latest["risk_budget"]+1e-8:
+                    raise BridgeError("تغيرت قيمة الحساب قبل الإرسال.")
+                if margin>getattr(fresh,"margin_free",0)*latest["margin_fraction"]:raise BridgeError("تغير الهامش قبل الإرسال.")
             if not allowed(): raise BridgeError("Trading stopped before submission.")
             if not journal.mark_send(self.account_key()):raise BridgeError("Uncertain order pending. Inspect MT5.")
             start=time.monotonic();result=api.order_send(req);latency_ms=round((time.monotonic()-start)*1000)
             if result is None: raise BridgeError("Uncertain order result. Inspect MT5; do not retry.")
             if result.retcode!=api.TRADE_RETCODE_DONE: raise BridgeError(f"Order not confirmed (retcode {result.retcode}); inspect terminal.")
             journal.clear_send(self.account_key())
+            self._history_cache=None
             position_id=0
             try:
                 deals=api.history_deals_get(ticket=int(result.deal))
@@ -328,6 +370,22 @@ class GoldMT5Connector:
                     own=[p for p in (api.positions_get(symbol=SYMBOL) or []) if p.magic==MAGIC]
                     if len(own)==1:position_id=int(getattr(own[0],"identifier",own[0].ticket))
                 except Exception:pass
+            if config.get("risk_preset","custom")!="custom":
+                try:
+                    actual_volume=float(result.volume);actual_price=float(result.price)
+                    fill_loss=api.order_calc_profit(order_type,SYMBOL,actual_volume,actual_price,worst_stop)
+                    if fill_loss is None or not math.isfinite(fill_loss) or fill_loss>=0:raise ValueError("could not estimate fill risk")
+                    estimates["filled_risk_estimate"]=abs(fill_loss)+config["exit_fee_buffer_usd"]
+                    estimates["policy"]=exit_policy(config,estimates["filled_risk_estimate"],volatility)
+                    if estimates["filled_risk_estimate"]>budget+1e-8:
+                        estimates["safety_warning"]="تجاوز تقدير المخاطرة بعد التنفيذ؛ أوقف الدخول وراجع المركز لدى الوسيط."
+                    positions=api.positions_get(symbol=SYMBOL)
+                    owned=[p for p in (positions or []) if p.magic==MAGIC and int(getattr(p,"identifier",p.ticket))==position_id]
+                    if len(owned)!=1 or not positive(getattr(owned[0],"sl",None)) or not positive(getattr(owned[0],"tp",None)) or abs(owned[0].sl-sl)>info.point+1e-8 or abs(owned[0].tp-tp)>info.point+1e-8:
+                        estimates["safety_warning"]="لم تؤكد حماية SL/TP للمركز بعد التنفيذ؛ أوقف الدخول وراجع MT5."
+                    if abs(actual_volume-volume)>1e-9:estimates["safety_warning"]="حجم التنفيذ مختلف؛ أوقف الدخول وراجع MT5."
+                except Exception:
+                    estimates["safety_warning"]="تعذر التحقق من المخاطر بعد التنفيذ؛ أوقف الدخول وراجع MT5."
             return {**estimates,"order":int(result.order),"deal":int(result.deal),"volume":float(result.volume),"price":float(result.price),"sl":sl,"tp":tp,"position":position_id,"account":self.account_key(),"requested_price":price,"latency_ms":latency_ms,"point":float(info.point),"slippage":abs(float(result.price)-price)}
     def _demo_account(self):
         a,t=self._account()
@@ -345,22 +403,24 @@ class GoldMT5Connector:
             if i is None or not positive(getattr(i,"trade_contract_size",None)):raise BridgeError("Broker contract details unavailable.")
             return {"size":float(i.trade_contract_size),"min":float(i.volume_min),"max":float(i.volume_max),"step":float(i.volume_step),"point":float(i.point),"digits":int(i.digits),"stops":int(i.trade_stops_level)}
     def historical(self,days):
-        """Read historical closed bars. Do not query or submit orders."""
-        with self.lock:
-            self._account()
-            data={}
-            for name,minutes in (("M1",1),("M5",5),("M15",15),("H1",60)):
+        """Read closed bars in bounded requests, yielding the connector lock per frame."""
+        data={};identity=self.identity
+        for name,minutes in (("M1",1),("M5",5),("M15",15),("H1",60)):
+            with self.lock:
+                self._account()
+                if self.identity!=identity:raise BridgeError("Account changed during history download.")
                 count=min(16000,int(days*1440/minutes)+70)
                 rows=self.api.copy_rates_from_pos(SYMBOL,getattr(self.api,"TIMEFRAME_"+name),1,count)
-                if rows is None or len(rows)<60:raise BridgeError("Insufficient history for "+name)
-                converted=[]
-                for row in rows:
-                    item={k:int(row[k]) if k in ("time","tick_volume") else float(row[k]) for k in ("time","open","high","low","close","tick_volume")}
-                    try:item["spread"]=int(row["spread"])
-                    except (KeyError,ValueError,TypeError,IndexError):item["spread"]=0
-                    converted.append(item)
-                data[name]=converted
-            return data
+            if rows is None or len(rows)<60:raise BridgeError("Insufficient history for "+name)
+            converted=[]
+            for row in rows:
+                item={k:int(row[k]) if k in ("time","tick_volume") else float(row[k]) for k in ("time","open","high","low","close","tick_volume")}
+                try:item["spread"]=int(row["spread"])
+                except (KeyError,ValueError,TypeError,IndexError):item["spread"]=0
+                converted.append(item)
+            data[name]=converted
+        if self.identity!=identity or not self.connected:raise BridgeError("Account changed during history download.")
+        return data
     def managed_positions(self):
         """Lightweight read for independent exit worker."""
         with self.lock:

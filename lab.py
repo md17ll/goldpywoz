@@ -8,7 +8,7 @@ def model_order(action,market,c,contract,school):
     price=market["ask"] if action=="BUY" else market["bid"]
     volatility=atr(market["candles"]["M1" if school in SCALP_MODES else "M5"])
     if volatility is None:return None
-    levels=trade_levels(action,price,volatility*(1 if school in SCALP_MODES else 1.5),(contract["stops"]+2)*contract["point"]+market["ask"]-market["bid"],contract["digits"])
+    levels=trade_levels(action,price,volatility*c.get("atr_stop_mult",1 if school in SCALP_MODES else 1.5),(contract["stops"]+2)*contract["point"]+market["ask"]-market["bid"],contract["digits"],c.get("target_rr",2))
     if not levels:return None
     sl,tp=levels
     # XAUUSDm USD-account contract-size approximation; simulation only.
@@ -18,7 +18,7 @@ def model_order(action,market,c,contract,school):
         plan=strict_volume({**c,"risk_equity_pct":0},c["risk_budget"],abs(price-sl)*contract["size"],abs(tp-price)*contract["size"],contract["min"],contract["max"],contract["step"],c["max_lot"],fee=c.get("paper_fee_usd",0)+c.get("exit_fee_buffer_usd",0))
         if plan is None:return None
         lot=plan[0]
-    return {"side":action,"price":price,"sl":sl,"tp":tp,"volume":lot,"school":school,"time":market["quote_time"],"contract":contract["size"],"fee":c.get("paper_fee_usd",0)}
+    return {"side":action,"price":price,"sl":sl,"tp":tp,"volume":lot,"school":school,"time":market["quote_time"],"contract":contract["size"],"fee":c.get("paper_fee_usd",0)+(c.get("exit_fee_buffer_usd",0) if c.get("risk_preset","custom")!="custom" else 0)}
 def net_at(p,price):
     return (price-p["price"])*(1 if p["side"]=="BUY" else -1)*p["volume"]*p["contract"]-p["fee"]
 def local_signal(market,school):
@@ -27,7 +27,7 @@ def local_signal(market,school):
     if school in ("SmartAuto","SmartScalp"):
         s,_=local_candidate(market,school);return s or {"action":"WAIT","ok":True}
     return {"action":"WAIT","ok":False}
-def backtest(frames,config,contract,school,spread,slippage=0):
+def backtest(frames,config,contract,school,spread,slippage=0,three_way=False,cancel=lambda:False):
     """Conservative bar replay: enter at following M1 open; stop wins ambiguous bars."""
     if school not in RULES+("SmartAuto","SmartScalp","LocalAuto") or school=="Micro":raise ValueError("اختر قاعدة محلية غير Tick؛ اختبار AI والتكتات غير متاح في محاكي الشموع.")
     if not risk_config_valid(config):raise ValueError("اضبط حدود المخاطر أولاً.")
@@ -42,16 +42,21 @@ def backtest(frames,config,contract,school,spread,slippage=0):
         elif config.get("max_hold_seconds",0) and t-p["time"]>=config["max_hold_seconds"]:price=row["open"]-slippage if p["side"]=="BUY" else row["open"]+sp+slippage
         return price
     def segment(start,end):
-        closes=[];p=None;last_signal_bar=None;daily_net=0;daily_entries=0;current_day=None;last_entry=0;peak=balance=drawdown=0
+        closes=[];p=None;last_signal_bar=None;daily_net=0;daily_entries=0;current_day=None;last_entry=0;peak=balance=drawdown=0;daily_peak=0;streak=0
         for i in range(start,end):
+            if i%128==0:
+                if cancel():raise RuntimeError("Training cancelled.")
+                time.sleep(.001)
             row=base[i];t=row["time"];day=t//86400
-            if day!=current_day:daily_net=0;daily_entries=0;current_day=day
+            if day!=current_day:daily_net=0;daily_entries=0;current_day=day;daily_peak=0;streak=0
             sp=max(spread,row.get("spread",0)*contract["point"])
             if p:
                 price=exit_price(p,row,sp,t)
                 if price is not None:
-                    net=net_at(p,price);closes.append(net);daily_net+=net;balance+=net;peak=max(peak,balance);drawdown=max(drawdown,peak-balance);p=None
+                    net=net_at(p,price);closes.append(net);daily_net+=net;daily_peak=max(daily_peak,daily_net);streak=streak+1 if net<0 else 0;balance+=net;peak=max(peak,balance);drawdown=max(drawdown,peak-balance);p=None
                 continue
+            if config.get("max_loss_streak",0) and streak>=config["max_loss_streak"]:continue
+            if config.get("max_drawdown_usd",0) and daily_peak-daily_net>=config["max_drawdown_usd"]:continue
             if daily_net<=-config["max_daily_loss"] or (config.get("daily_profit_limit",0)>0 and daily_net>=config["daily_profit_limit"]) or (config.get("max_daily_trades",0)>0 and daily_entries>=config["max_daily_trades"]) or t-last_entry<config.get("cooldown_seconds",60) or sp>config["max_spread"]:continue
             closed={}
             for name,rows in frames.items():
@@ -64,17 +69,23 @@ def backtest(frames,config,contract,school,spread,slippage=0):
             m={"candles":closed,"bid":row["open"]-slippage,"ask":row["open"]+sp+slippage,"quote_time":t}
             s=strict_filter(local_signal(m,school),m,config)
             if s.get("ok") and s["action"] in ("BUY","SELL"):
-                p=model_order(s["action"],m,config,contract,school)
+                budget=min(config["risk_budget"],config["max_daily_loss"]+daily_net)
+                if config.get("max_drawdown_usd",0):budget=min(budget,config["max_drawdown_usd"]-(daily_peak-daily_net))
+                p=model_order(s["action"],m,{**config,"risk_budget":budget},contract,school)
                 if p:
                     daily_entries+=1;last_entry=t
                     price=exit_price(p,row,sp,t)
                     if price is not None:
-                        net=net_at(p,price);closes.append(net);daily_net+=net;balance+=net;peak=max(peak,balance);drawdown=max(drawdown,peak-balance);p=None
+                        net=net_at(p,price);closes.append(net);daily_net+=net;daily_peak=max(daily_peak,daily_net);streak=streak+1 if net<0 else 0;balance+=net;peak=max(peak,balance);drawdown=max(drawdown,peak-balance);p=None
         if p and end>start:
             last=base[end-1];price=last["close"] if p["side"]=="BUY" else last["close"]+spread
             net=net_at(p,price);closes.append(net);balance+=net;peak=max(peak,balance);drawdown=max(drawdown,peak-balance)
         return {"trades":len(closes),"wins":sum(x>0 for x in closes),"net":balance,"drawdown":drawdown}
-    return {"school":school,"train":segment(0,cut),"forward":segment(cut,len(base)),"bars":len(base),"method":"M1 OHLC: SL/TP, time, daily net/count, cooldown, spread; no AI/tick replay/news/trailing/equity cap; estimated costs"}
+    method="M1 OHLC: stop-first, SL/TP, time, daily net/count, cooldown, spread; no AI/tick replay/news/trailing; estimated costs"
+    if three_way:
+        a,b=int(len(base)*.5),int(len(base)*.75)
+        return {"school":school,"train":segment(0,a),"validation":segment(a,b),"forward":segment(b,len(base)),"bars":len(base),"method":method}
+    return {"school":school,"train":segment(0,cut),"forward":segment(cut,len(base)),"bars":len(base),"method":method}
 class Paper:
     def __init__(self,journal):
         self.journal=journal;self.active=False;self.position=None;self.last_bar=None;self.reason="متوقف";self.config={};self.contract={};self.day=None;self.daily_net=0;self.entries=0;self.last_entry=0;self.account="legacy"

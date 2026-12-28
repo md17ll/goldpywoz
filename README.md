@@ -1,4 +1,4 @@
-# Gold AI Bridge 3.1.0 · Windows x64
+# Gold AI Bridge 4.0.0 · Windows x64
 
 This build can execute real XAUUSDm orders. Verify the MT5 account and server before authorizing. The same dashboard follows the account connected in MT5, one at a time. A new live profile has no risk budget. Enable locally by typing the account number and separately starting or confirming an order. Live permission is session-only. Telegram cannot enable live execution. A manual stop stops entries only. Locking live disables local exit management as well. Monitor existing positions in MT5.
 
@@ -106,3 +106,10 @@ python -m unittest discover -s tests -v
 - Daily limits, waiting for data, spread, cooldown, transient AI errors keep the engine armed; uncertain orders, changed account, explicit stop/emergency and unknown execution failures still disarm. Reconnecting does not unlock a different real account.
 - Full broker exit-deal history by UTC period, direction/result/ticket/strategy filters; displayed up to 2000 matching deals, incomplete labels identified. Analytics reflect locally reconciled full positions, with source known on new entries and older entries filtered as unknown. Log filters cover last 1000 events. No automatic adjustment of risk from wins/losses.
 - Documentation/help controls per risk field, AI red labels, local green, compact chart selector. Simulation is approximate and does not model all live safeguards or execution constraints; not a profitability test.
+
+## 4.0.0 — automatic protection, local calibration and chart space
+- Existing DEMO profiles migrate to Conservative; manually saved input values are retained under Custom. LIVE profiles retain prior settings and session authorization rules.
+- Four automatic presets resolve ceilings from min(balance,equity); hard minimum-lot, cost, spread, drawdown and margin checks reject unsuitable trades. No guaranteed profit; small accounts may have no affordable order. Profiles use fixed DEMO engineering assumptions, not empirically optimal settings. News/calendar stays user-controlled.
+- Automatic exit policies are frozen at entry: broker SL/TP, estimated break-even/trailing thresholds based on risk, maximum duration. No small fixed cash target with disproportionately large stop in auto profiles. Existing open positions keep previous policies.
+- Adaptive DEMO + LocalAuto tests eight local rule sets: 50% train, 25% validation, 25% untouched final segment. A single finalist must pass all three. No adaptive changes to LIVE or risk ceiling. Negative completed-trade cohorts can block the finalist; insufficient evidence means WAIT. Explicit training and daily background refresh when enabled. OHLC replay approximates costs and cannot validate tick execution, dynamic trailing or news events.
+- MT5 history fetched in bounded frame requests, account-specific completed-bar/exit caches, no cached order safety checks, lower GUI journal read frequency, snapshot latency indicator. Performance depends on terminal/network. Price axis gutter and future chart space.

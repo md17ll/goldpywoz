@@ -3,6 +3,8 @@ from mt5_connector import BridgeError
 from ai_engine import safe_text
 from strategies import StrategyEngine, requires_ai, CATALOG, SCALP_MODES, decision_frame
 from lab import Paper
+from presets import effective
+from coach import calibrate,losses_by_school
 
 class Controller:
     def __init__(self, bridge, settings, journal, ai):
@@ -30,6 +32,56 @@ class Controller:
         self.last={"action":"WAIT","reason":"المحرك متوقف حتى يتم تشغيل Demo","ok":False}
         self.stop_event=threading.Event()
         self.notify=lambda _:None
+        self.coach_lock=threading.Lock()
+        self.coach_status="لم يبدأ التدريب"
+        self.coach_next=0.
+        self.coach_thread=None
+    def effective(self,c,snapshot=None):
+        if c.get("risk_preset","custom")=="custom":return dict(c)
+        try:return effective(c,snapshot or self.bridge.snapshot())
+        except (ValueError,TypeError) as exc:raise BridgeError(str(exc)) from exc
+    def train(self,automatic=False):
+        if not self.bridge.connected or self.bridge.live:raise BridgeError("التدريب التكيفي على Demo فقط.")
+        if not self.coach_lock.acquire(blocking=False):return False
+        identity=self.bridge.identity;account=identity
+        self.coach_status="جارٍ تحميل التاريخ…"
+        self.coach_next=time.monotonic()+3600
+        def cancelled():return self.stop_event.is_set() or self.bridge.identity!=identity or not self.bridge.connected or self.bridge.live
+        def work():
+            try:
+                c=self.settings.snapshot()
+                snap=self.bridge.snapshot()
+                # For comparison, use selected ceilings; no imaginary leverage or lot rounding.
+                if c.get("risk_preset","custom")=="custom":
+                    c={**c,"risk_preset":"conservative"}
+                c=self.effective(c,snap)
+                contract=self.bridge.contract();frames=self.bridge.historical(14)
+                if cancelled():return
+                report=calibrate(frames,c,contract,lambda v:setattr(self,"coach_status",v),cancelled)
+                if cancelled():return
+                report["profile"]=c["risk_preset"]
+                report["ceiling"]=c["risk_budget"]
+                self.journal.save_coach(account,report)
+                self.coach_status="اكتمل التدريب؛ "+("مرشح اجتاز الاختبار: "+report["accepted"] if report["accepted"] else "لا مرشح مثبت؛ انتظار")
+                self.coach_next=time.monotonic()+86400
+                self.journal.add("INFO",self.coach_status)
+            except Exception as exc:
+                self.coach_status="التدريب غير متاح: "+safe_text(str(exc),limit=150)
+                self.journal.add("WARN",self.coach_status)
+            finally:self.coach_lock.release()
+        self.coach_thread=threading.Thread(target=work,daemon=True);self.coach_thread.start();return True
+    def coaching(self,c,signal):
+        if self.bridge.live or c.get("risk_preset")!="adaptive" or c.get("school")!="LocalAuto" or signal.get("action")=="WAIT":return signal
+        account=self.bridge.account_key();report=self.journal.coach_report(self.bridge.identity)
+        selected=signal.get("candidate")
+        if not report.get("accepted") or report.get("profile")!="adaptive" or time.time()-report.get("ts",0)>7*86400:
+            return {**signal,"action":"WAIT","reason":"التعلم التكيفي: لا مرشح اجتاز الاختبار المستقل."}
+        if selected!=report["accepted"]:
+            return {**signal,"action":"WAIT","reason":"التعلم التكيفي: الفرصة ليست من المرشح المختبر."}
+        observed=losses_by_school(self.journal.coach_outcomes(account,self.bridge.identity)).get(selected,{})
+        if observed.get("blocked"):
+            return {**signal,"action":"WAIT","reason":"التعلم التكيفي: نتائج صفقات مؤكدة سلبية؛ حظر المرشح."}
+        return signal
     def status(self):
         with self.lock:
             return self.enabled and not self.stop_requested.is_set(),self.last.copy()
@@ -56,7 +108,7 @@ class Controller:
             if not updates:return
             candidate={**current,**updates}
             if self.status()[0]:
-                if not risk_config_valid(candidate):raise BridgeError("أوقف الدخول أولاً قبل تعديل حدود غير صالحة.")
+                if not risk_config_valid(self.effective(candidate)):raise BridgeError("أوقف الدخول أولاً قبل تعديل حدود غير صالحة.")
                 if requires_ai(candidate["school"]) and not candidate.get("openrouter_key"):
                     raise BridgeError("الاستراتيجية تحتاج مفتاح الذكاء الاصطناعي.")
             self.settings.save(updates)
@@ -86,7 +138,7 @@ class Controller:
             if self.journal.pending_send(self.bridge.account_key()):raise BridgeError("أمر غير مؤكد. راجع MT5 ثم قسم حساباتي.")
             if not a["demo"] and getattr(self.bridge,"permit",None)!=a.get("identity","locked"):raise BridgeError("يلزم تفعيل الحساب الحقيقي من ويندوز")
             if a["currency"]!="USD" or not a["trade_allowed"]:raise BridgeError("تحقق من عملة USD وإذن التداول الآلي")
-            c=self.settings.snapshot()
+            c=self.effective(self.settings.snapshot(),a)
             if not risk_config_valid(c): raise BridgeError("اضبط حدود المخاطر أولاً.")
             school=c.get("school","ICT")
             if school not in CATALOG: raise BridgeError("اختر استراتيجية معروفة.")
@@ -148,7 +200,9 @@ class Controller:
                     signal={"action":"WAIT","reason":blocked,"ok":False}
                     with self.lock: self.last=signal
                     return signal
-            try:market=self.bridge.market()
+            try:
+                c=self.effective(c)
+                market=self.bridge.market()
             except BridgeError as exc:
                 if not automatic:raise
                 result={"action":"WAIT","reason":str(exc),"ok":False}
@@ -167,7 +221,12 @@ class Controller:
                     if generation!=self.generation or self.stop_requested.is_set(): return self.last.copy()
                     if self.last_auto_bar==key: return self.last.copy()
                     self.last_auto_bar=key;self.decision_count+=1
-            signal=self.ai.analyze(market,c,custom) if custom else self.strategy.decide(market,c,self.journal.scores(self.bridge.account_key()))
+            scores=self.journal.scores(self.bridge.account_key())
+            if not self.bridge.live and c.get("risk_preset")=="adaptive" and c.get("school")=="LocalAuto":
+                report=self.journal.coach_report(self.bridge.identity)
+                if report.get("accepted"):scores[report["accepted"]]=1e6
+            signal=self.ai.analyze(market,c,custom) if custom else self.strategy.decide(market,c,scores)
+            if not custom:signal=self.coaching(c,signal)
             with self.lock:
                 if automatic and generation!=self.generation:return self.last.copy()
                 self.last=signal
@@ -199,6 +258,7 @@ class Controller:
                                 market["scalp"]=signal["candidate"] in SCALP_MODES
                             result=self.bridge.execute_demo(signal["action"],market,c,self.journal,allowed)
                             self.record_trade(result,signal,c)
+                            if result.get("safety_warning"):self.pause(result["safety_warning"])
                             message=f"تم تنفيذ {self.mode()}: {signal['action']} #{result['order']} | {result['volume']} lot | SL {result['sl']:.2f} | TP {result['tp']:.2f} | {c.get('school','ICT')}"
                             self.journal.add("ORDER",message)
                         except BridgeError as exc:
@@ -239,6 +299,11 @@ class Controller:
                     with self.paper_lock:self.paper.reason=safe_text(str(exc),limit=200)
             try:
                 c=self.settings.snapshot()
+                if self.bridge.connected and not self.bridge.live and c.get("risk_preset")=="adaptive" and c.get("coach_auto",True) and time.monotonic()>=self.coach_next:
+                    report=self.journal.coach_report(self.bridge.identity)
+                    if report.get("profile")!="adaptive" or time.time()-report.get("ts",0)>=86400:
+                        if not self.bridge.snapshot()["positions"]:self.train(True)
+                    else:self.coach_next=time.monotonic()+3600
                 delay=max(5,min(3600,int(c["interval"])))
                 if c.get("school") in SCALP_MODES:delay=min(delay,5)
             except (TypeError, ValueError): delay=60
@@ -247,8 +312,8 @@ class Controller:
     def record_trade(self,result,signal,config):
         self.last_execution=result.copy()
         school=signal.get("candidate") or signal.get("school") or config.get("school","Manual")
-        policy={k:config.get(k,0) for k in ("scalp_profit_usd","max_hold_seconds","exit_fee_buffer_usd","break_even_usd","trailing_start_usd","trailing_distance","max_deviation_points")}
-        details={"engine":config.get("school","Manual") if signal.get("school")!="Manual" else "Manual","source":"ai" if requires_ai(config.get("school")) and signal.get("school")!="Manual" else "local","policy":policy,"direction":signal["action"],"reason":signal.get("reason","")[:500],"entry":result["price"],"sl":result["sl"],"tp":result["tp"],"volume":result["volume"],"regime":signal.get("regime"),"latency_ms":result.get("latency_ms"),"slippage":result.get("slippage"),"risk_estimate":result.get("risk_estimate"),"reward_estimate":result.get("reward_estimate")}
+        policy=result.get("policy") or {k:config.get(k,0) for k in ("scalp_profit_usd","max_hold_seconds","exit_fee_buffer_usd","break_even_usd","trailing_start_usd","trailing_distance","max_deviation_points")}
+        details={"engine":config.get("school","Manual") if signal.get("school")!="Manual" else "Manual","source":"ai" if requires_ai(config.get("school")) and signal.get("school")!="Manual" else "local","policy":policy,"direction":signal["action"],"identity":self.bridge.identity,"risk_preset":config.get("risk_preset","custom"),"quality":signal.get("quality"),"reason":signal.get("reason","")[:500],"entry":result["price"],"sl":result["sl"],"tp":result["tp"],"volume":result["volume"],"regime":signal.get("regime"),"latency_ms":result.get("latency_ms"),"slippage":result.get("slippage"),"risk_estimate":result.get("risk_estimate"),"filled_risk_estimate":result.get("filled_risk_estimate"),"safety_warning":result.get("safety_warning"),"reward_estimate":result.get("reward_estimate")}
         if result.get("position"):self.journal.record_entry(result["account"],result["position"],school,details)
         else:self.journal.add("WARN","Broker confirmed order but position identity not yet available; broker SL/TP remain, no software-managed exit.")
         point=result.get("point")
@@ -262,7 +327,7 @@ class Controller:
                 if self.paper.active or self.paper.position:raise BridgeError("أوقف وأغلق Paper أولاً.")
             with self.lock:
                 self.generation+=1;generation=self.generation
-            c=self.settings.snapshot();snap=self.bridge.snapshot()
+            c=self.settings.snapshot();snap=self.bridge.snapshot();c=self.effective(c,snap)
             if self.journal.pending_send(self.bridge.account_key()):raise BridgeError("Uncertain order pending. Inspect MT5.")
             if not snap["demo"] and self.bridge.permit!=snap["identity"]:raise BridgeError("الحساب الحقيقي مقفل")
             m=self.bridge.market();m["manual_lot"]=lot;m["scalp"]=c.get("school") in SCALP_MODES
@@ -271,11 +336,12 @@ class Controller:
             try:
                 res=self.bridge.execute_demo(action,m,c,self.journal,allowed)
                 self.record_trade(res,{"school":"Manual","action":action,"reason":"تأكيد يدوي من ويندوز"},c)
+                if res.get("safety_warning"):self.pause(res["safety_warning"])
             except BridgeError:
                 if self.journal.pending_send(self.bridge.account_key()):self.pause("أمر يدوي غير مؤكد؛ راجع الوسيط.")
                 raise
             with self.lock:self.generation+=1
-            self.wait_reason("تنفيذ يدوي؛ انتظار التهدئة",max(5,c.get("cooldown_seconds",60)))
+            if not res.get("safety_warning"):self.wait_reason("تنفيذ يدوي؛ انتظار التهدئة",max(5,c.get("cooldown_seconds",60)))
             self.journal.add("ORDER",f"Manual {self.mode()} {action} #{res['order']} | {res['volume']} lot")
             self._alert(f"صفقة يدوية {self.mode()} {action} #{res['order']} | {res['volume']} lot")
             return res
@@ -297,7 +363,7 @@ class Controller:
         return res
     def start_paper(self):
         with self.config_lock:
-            self.set_enabled(False);c=self.settings.snapshot()
+            self.set_enabled(False);c=self.effective(self.settings.snapshot())
             from risk_manager import risk_config_valid
             if not risk_config_valid(c):raise BridgeError("اضبط حدود المخاطر أولاً.")
             if c["school"] in ("AI_Autonomous","Hybrid"):raise BridgeError("Paper يدعم القواعد المحلية وSmartAuto المحلي فقط.")
@@ -332,7 +398,15 @@ class Controller:
                     with self.bridge.lock:
                         if self.bridge.account_key()!=account:break
                         outcome=self.bridge.position_outcome(pid,with_time=True)
-                    if outcome is not None:self.journal.record_outcome(account,pid,outcome[0],outcome[1])
+                    if outcome is not None:
+                        mem=self.journal.memory_entry(account,pid)
+                        self.journal.record_outcome(account,pid,outcome[0],outcome[1])
+                        details=(mem or {}).get("details",{})
+                        risk=details.get("filled_risk_estimate") or details.get("risk_estimate")
+                        note=f"ذاكرة النتائج #{pid} | {(mem or {}).get('school','?')} | صافي مؤكد {outcome[0]:+.2f} USD"
+                        if isinstance(risk,(int,float)) and risk>0:
+                            note+=f" | مخاطرة تقديرية {risk:.2f} | نتيجة {outcome[0]/risk:+.2f}R"
+                        self.journal.add("LEARN",note)
         for p in positions:
             key=(p["account"],p["position"])
             if key in self.close_blocked:continue

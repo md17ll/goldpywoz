@@ -34,7 +34,9 @@ def system_report(controller,telegram_state=None,check_key=True,check_model=Fals
     if bridge.api is not None: add("مكتبة MT5","PASS",getattr(bridge.api,"__version__","Loaded"))
     else: add("مكتبة MT5","FAIL",bridge.import_error or "غير محملة")
     try:
-        s=bridge.snapshot()
+        import time
+        stamp=time.monotonic();s=bridge.snapshot()
+        add("زمن قراءة MT5","PASS",f"{(time.monotonic()-stamp)*1000:.0f} ms (قراءة الحساب والسعر والمراكز؛ ليس زمن تنفيذ الأمر)")
         add("اتصال Exness","PASS",s["server"]+" | "+("Demo" if s["demo"] else "LIVE · "+("مفعّل" if bridge.permit else "مقفل")))
         add("إذن التداول الآلي","PASS" if s["trade_allowed"] and (s["demo"] or bridge.permit) else "WARN",
             "مسموح · "+controller.mode() if s["trade_allowed"] and (s["demo"] or bridge.permit) else "غير جاهز للتنفيذ — لا تنفذ صفقات")
@@ -45,7 +47,12 @@ def system_report(controller,telegram_state=None,check_key=True,check_model=Fals
     if telegram_check:
         check("Telegram",telegram_check)
     elif telegram_state: add("Telegram","PASS" if telegram_state=="متصل" else "WARN",telegram_state)
-    add("إدارة المخاطر","PASS" if risk_config_valid(cfg) else "WARN","مضبوطة" if risk_config_valid(cfg) else "تحتاج ضبط الحدود قبل بدء التداول")
+    try:
+        resolved=controller.effective(cfg)
+        ok=risk_config_valid(resolved)
+        add("إدارة المخاطر","PASS" if ok else "WARN",f"{resolved.get('risk_preset','custom')} | {resolved['risk_budget']:.2f} USD / صفقة" if ok else "تحتاج ضبط الحدود قبل بدء التداول")
+    except Exception as exc:add("إدارة المخاطر","WARN",str(exc))
+    add("التدريب المحلي","PASS",controller.coach_status if controller.mode()=="Demo" else "لا تعديل تكيفي في LIVE")
     enabled,signal=controller.status()
     add("التداول","WARN" if enabled else "PASS",controller.mode()+" نشط" if enabled else "متوقف؛ لا يوجد تنفيذ آلي")
     school=cfg.get("school","ICT")
