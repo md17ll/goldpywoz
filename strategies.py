@@ -10,13 +10,24 @@ CATALOG={
     "VSA":("VSA","اتساع الشمعة وحجم التيك وموقع الإغلاق ضمنها.","محلي"),
     "Classic":("Classic · EMA","تقاطع EMA 8 و21 مع اتجاه الإطار الأعلى.","محلي"),
     "Scalping":("Scalping","استمرار الاتجاه مع اختراق نطاق قصير على M1.","محلي"),
+    "Micro":("Micro · Tick","اتجاه نبضات السبريد/السعر مع تأكيد اتجاه M1.","محلي"),
+    "Momentum":("Momentum Scalping","جسم شمعة قوي وحجم تيك مرتفع مع اتجاه قصير.","محلي"),
+    "Reversal":("Reversal Scalping","استرداد قمة أو قاع قريب بعد تجاوز السعر.","محلي"),
+    "Breakout":("Breakout Scalping","إغلاق خارج نطاق M1 قصير مع اتجاه M5.","محلي"),
+    "Range":("Range Scalping","ارتداد طرف نطاق ضيق مع تأكيد شمعة مقفلة.","محلي"),
+    "SmartScalp":("Smart AI Scalping","انتقاء فرصة سكالب محلية ثم تأكيد AI.","محلي + AI"),
+    "SmartAuto":("SMART AUTO TRADE","اختيار قاعدة حسب حالة السوق وتقييم النتائج ثم تأكيد AI.","محلي + AI"),
     "PriceAction":("Price Action","ابتلاع سعري مع اتجاه M15.","محلي"),
     "AI_Autonomous":("AI Trade","قرار النموذج من بيانات الشموع المقفلة، مع حواجز التنفيذ المستقلة.","AI"),
     "Hybrid":("Hybrid AI","اتفاق قاعدتين محليتين على الأقل ثم موافقة AI على الاتجاه ذاته.","محلي + AI"),
 }
-RULES=tuple(k for k in CATALOG if k not in ("AI_Autonomous","Hybrid"))
+AI_MODES=("AI_Autonomous","Hybrid","SmartScalp","SmartAuto")
+RULES=tuple(k for k in CATALOG if k not in AI_MODES)
+SCALP_RULES=("Scalping","Micro","Momentum","Reversal","Breakout","Range")
+SCALP_MODES=SCALP_RULES+("SmartScalp","SmartAuto")
+def decision_frame(school):return "M1" if school in SCALP_MODES+("AI_Autonomous","Hybrid") else "M5"
 
-def requires_ai(school): return school in ("AI_Autonomous","Hybrid")
+def requires_ai(school): return school in AI_MODES
 
 def signal(action,reason,school,ok=True,**extra):
     return {"action":action,"reason":reason,"ok":ok,"school":school,**extra}
@@ -49,7 +60,7 @@ def evaluate(school,data):
     if school not in RULES: return signal("WAIT","استراتيجية غير معروفة.",school,False)
     try: frames=validate(data)
     except (ValueError,TypeError,KeyError,OverflowError) as exc: return signal("WAIT",str(exc),school,False)
-    rows=frames["M1"] if school=="Scalping" else frames["M5"]
+    rows=frames[decision_frame(school)]
     a,b=rows[-2:]; prev=rows[-13:-1]
     lo=min(x["low"] for x in prev); hi=max(x["high"] for x in prev)
     volume=sum(x["tick_volume"] for x in prev)/len(prev)
@@ -83,6 +94,36 @@ def evaluate(school,data):
         up=local==1 and t15==1 and bullish and b["close"]>max(x["high"] for x in recent)
         down=local==-1 and t15==-1 and bearish and b["close"]<min(x["low"] for x in recent)
         detail="اختراق نطاق M1 القصير مع اتجاه M15"
+    elif school=="Micro":
+        ticks=data.get("ticks",[])
+        # Require genuine recent bid/ask changes, not simulated candle ticks.
+        if len(ticks)<6:return signal("WAIT","نبضات سعر حديثة غير كافية.",school,source="local")
+        mids=[(x["bid"]+x["ask"])/2 for x in ticks[-8:]]
+        steps=[b-a for a,b in zip(mids,mids[1:])]
+        move=mids[-1]-mids[0]; spread=data["ask"]-data["bid"]
+        up=move>spread and sum(x>0 for x in steps)>=len(steps)-2 and trend(rows)==1
+        down=move < -spread and sum(x<0 for x in steps)>=len(steps)-2 and trend(rows)==-1
+        detail="اتجاه نبضات السعر مع اتجاه M1"
+    elif school=="Momentum":
+        strong=volume>0 and b["tick_volume"]>=1.3*volume and wide>0 and abs(body)>=.65*span and span>=1.2*wide
+        up=strong and bullish and trend(rows)==1 and trend(frames["M5"])==1
+        down=strong and bearish and trend(rows)==-1 and trend(frames["M5"])==-1
+        detail="زخم شمعة M1 وحجم التيك مع اتجاه M5"
+    elif school=="Reversal":
+        up=sweep_up and b["close"]>=b["low"]+.65*span
+        down=sweep_down and b["close"]<=b["low"]+.35*span
+        detail="ارتداد بعد استرداد مستوى قصير"
+    elif school=="Breakout":
+        up=b["close"]>hi and bullish and trend(frames["M5"])==1
+        down=b["close"]<lo and bearish and trend(frames["M5"])==-1
+        detail="اختراق نطاق M1 مع اتجاه M5"
+    elif school=="Range":
+        width=hi-lo
+        closes=[r["close"] for r in prev]
+        flat=width>0 and abs(closes[-1]-closes[0])<.3*width
+        up=flat and b["low"]<=lo+.15*width and b["close"]>lo+.2*width and bullish
+        down=flat and b["high"]>=hi-.15*width and b["close"]<hi-.2*width and bearish
+        detail="ارتداد من طرف نطاق عرضي"
     elif school=="PriceAction":
         up=a["close"]<a["open"] and bullish and b["open"]<=a["close"] and b["close"]>=a["open"] and t15==1
         down=a["close"]>a["open"] and bearish and b["open"]>=a["close"] and b["close"]<=a["open"] and t15==-1
@@ -90,15 +131,46 @@ def evaluate(school,data):
     if up==down: return signal("WAIT","لا توجد إشارة مكتملة وفق قواعد "+school+".",school,ok=True,source="local")
     return signal("BUY" if up else "SELL",detail,school,source="local")
 
+def regime(market):
+    frames=market["candles"]; rows=frames["M15"]; closes=[r["close"] for r in rows[-20:]]
+    vol=atr(rows) or 0
+    if not vol:return "unknown"
+    recent=atr(rows[-15:]) or vol; older=atr(rows[:-15]) or vol
+    if older>0 and recent>2.2*older:return "volatile"
+    direction=abs(closes[-1]-closes[0])/vol
+    return "trend" if direction>=2.5 else "range"
+
+def local_candidate(market,school,scores=None):
+    state=regime(market)
+    if state=="volatile":return None,state
+    names=(("Momentum","Breakout","Scalping","Micro","SMC","Classic") if state=="trend" else ("Range","Reversal","Wyckoff","ICT","PriceAction"))
+    if school=="SmartScalp":names=tuple(k for k in names if k in SCALP_RULES)
+    hits=[evaluate(k,market) for k in names]
+    buy=[x for x in hits if x["ok"] and x["action"]=="BUY"];sell=[x for x in hits if x["ok"] and x["action"]=="SELL"]
+    if bool(buy)==bool(sell):return None,state
+    candidates=buy or sell
+    ranking=scores or {}
+    # Use measured historical performance only to rank otherwise valid candidates.
+    # No parameter/risk adjustment, and ignore insufficient samples.
+    candidates.sort(key=lambda x:ranking.get(x["school"],0),reverse=True)
+    return candidates[0],state
+
 class StrategyEngine:
     def __init__(self,ai): self.ai=ai
-    def decide(self,market,c):
+    def decide(self,market,c,scores=None):
         school=c.get("school","ICT")
         if school in RULES: return evaluate(school,market)
         try: validate(market)
         except (ValueError,TypeError,KeyError,OverflowError) as exc: return signal("WAIT",str(exc),school,False,source="validation")
         if school=="AI_Autonomous":
             s=self.ai.analyze(market,c);return {**s,"school":school,"source":"AI"}
+        if school in ("SmartAuto","SmartScalp"):
+            candidate,state=local_candidate(market,school,scores)
+            if not candidate:return signal("WAIT","حالة السوق: "+state+"؛ لا فرصة محلية متوافقة.",school,source="auto")
+            result=self.ai.analyze({**market,"local_candidate":{"action":candidate["action"],"rules":[candidate["school"]],"regime":state}},c)
+            if not result.get("ok"):return {**result,"school":school,"source":"AI"}
+            if result["action"]!=candidate["action"]:return signal("WAIT","AI لم يؤكد الفرصة المحلية.",school,source="auto")
+            return signal(candidate["action"],candidate["reason"]+" | "+result["reason"],school,source="auto",candidate=candidate["school"],regime=state,model=result.get("model"))
         if school=="Hybrid":
             decisions=[evaluate(k,market) for k in RULES]
             buys=[r["school"] for r in decisions if r["ok"] and r["action"]=="BUY"]

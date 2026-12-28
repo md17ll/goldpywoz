@@ -1,4 +1,4 @@
-import sqlite3, threading, time
+import sqlite3, threading, time, json, datetime
 from settings import ROOT
 
 class Journal:
@@ -11,6 +11,52 @@ class Journal:
             self.db.execute("CREATE TABLE IF NOT EXISTS ui_panel (identity TEXT PRIMARY KEY, message_id INTEGER NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS exit_monitor (account TEXT PRIMARY KEY)")
             self.db.execute("CREATE TABLE IF NOT EXISTS seen_exits (account TEXT, deal INTEGER, PRIMARY KEY(account,deal))")
+            self.db.execute("CREATE TABLE IF NOT EXISTS trade_memory (account TEXT, position INTEGER, school TEXT, details TEXT, entry_time INTEGER, outcome REAL, exit_time INTEGER, PRIMARY KEY(account,position))")
+            self.db.execute("CREATE TABLE IF NOT EXISTS close_attempts (account TEXT, position INTEGER, ts INTEGER, PRIMARY KEY(account,position))")
+            self.db.execute("CREATE TABLE IF NOT EXISTS ai_usage (day TEXT PRIMARY KEY, calls INTEGER NOT NULL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS paper_results (id INTEGER PRIMARY KEY, ts INTEGER, details TEXT, net REAL)")
+    def record_entry(self,account,position,school,details):
+        if not position or int(position)<=0:return
+        with self.lock,self.db:
+            self.db.execute("INSERT OR IGNORE INTO trade_memory(account,position,school,details,entry_time) VALUES(?,?,?,?,?)",(str(account),int(position),school,json.dumps(details,ensure_ascii=False,allow_nan=False),int(time.time())))
+    def memory_entry(self,account,position):
+        with self.lock:
+            row=self.db.execute("SELECT school,details,entry_time FROM trade_memory WHERE account=? AND position=?",(str(account),int(position))).fetchone()
+        return {"school":row[0],"details":json.loads(row[1]),"entry_time":row[2]} if row else None
+    def record_outcome(self,account,position,net):
+        with self.lock,self.db:
+            self.db.execute("UPDATE trade_memory SET outcome=?,exit_time=? WHERE account=? AND position=? AND outcome IS NULL",(float(net),int(time.time()),str(account),int(position)))
+    def pending_memory(self,account):
+        with self.lock:return [row[0] for row in self.db.execute("SELECT position FROM trade_memory WHERE account=? AND outcome IS NULL ORDER BY entry_time DESC LIMIT 100",(str(account),))]
+    def learning_stats(self,account=None):
+        with self.lock:
+            query="SELECT school,COUNT(*),SUM(CASE WHEN outcome>0 THEN 1 ELSE 0 END),SUM(outcome),AVG(outcome) FROM trade_memory WHERE outcome IS NOT NULL"
+            args=()
+            if account is not None:query+=" AND account=?";args=(str(account),)
+            return [{"school":k,"count":n,"wins":w,"net":net,"average":avg} for k,n,w,net,avg in self.db.execute(query+" GROUP BY school",args)]
+    def scores(self,account):
+        return {r["school"]:r["average"] for r in self.learning_stats(account) if r["count"]>=20}
+    def reserve_close(self,account,position):
+        with self.lock,self.db:
+            return self.db.execute("INSERT OR IGNORE INTO close_attempts VALUES(?,?,?)",(str(account),int(position),int(time.time()))).rowcount==1
+    def reserve_ai(self,limit=0):
+        day=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        with self.lock,self.db:
+            self.db.execute("INSERT OR IGNORE INTO ai_usage VALUES(?,0)",(day,))
+            if limit and self.db.execute("SELECT calls FROM ai_usage WHERE day=?",(day,)).fetchone()[0]>=limit:return False
+            self.db.execute("UPDATE ai_usage SET calls=calls+1 WHERE day=?",(day,))
+            return True
+    def ai_count(self):
+        day=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        with self.lock:
+            row=self.db.execute("SELECT calls FROM ai_usage WHERE day=?",(day,)).fetchone()
+        return row[0] if row else 0
+    def add_paper(self,details,net):
+        with self.lock,self.db:self.db.execute("INSERT INTO paper_results(ts,details,net) VALUES(?,?,?)",(int(time.time()),json.dumps(details,ensure_ascii=False),float(net)))
+    def paper_stats(self):
+        with self.lock:
+            n,net=self.db.execute("SELECT COUNT(*),COALESCE(SUM(net),0) FROM paper_results").fetchone()
+        return {"count":n,"net":net}
     def new_exits(self,account,exits):
         """First read is a silent baseline. Subsequent broker exit deals notify once."""
         with self.lock,self.db:

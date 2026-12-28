@@ -10,6 +10,8 @@ SCHOOLS = {
     "Classic": "Evaluate trend, support, resistance and momentum from supplied candles.",
     "Scalping": "Evaluate short-term breakouts and higher timeframe context.",
     "PriceAction": "Evaluate candle patterns and market structure.",
+    "SmartAuto": "Confirm or abstain on the selected local candidate based on market regime.",
+    "SmartScalp": "Confirm or abstain on the short-lived local scalp candidate.",
     "Hybrid": "Review the local candidate. Confirm the same direction only if the supplied data supports it; otherwise WAIT.",
     "AI_Autonomous": "Compare trend, liquidity and volatility across supplied timeframes; abstain when uncertain.",
 }
@@ -27,7 +29,7 @@ def safe_text(value, secrets=(), limit=450):
 
 def request_json(url, payload=None, headers=None, timeout=15):
     body = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"GoldAIBridge/2.0.0", **(headers or {})})
+    req = urllib.request.Request(url, data=body, headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"GoldAIBridge/2.1.0", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
@@ -134,19 +136,31 @@ class AIEngine:
             return {"ok":False,"code":None,"reason":"مفتاح OpenRouter غير مضبوط."}
         payload={"model":config.get("model","openrouter/auto"),"messages":messages,
                  "temperature":0.1,"max_tokens":max_tokens}
+        guard=getattr(self,"guard",None)
+        if guard and not guard(int(config.get("max_daily_ai_calls",0))):return {"ok":False,"code":429,"kind":"local_budget","reason":"تم بلوغ حد طلبات AI اليومي المحلي."}
+        if config.get("ai_low_reasoning",False):payload["reasoning"]={"effort":"low","exclude":True}
+        if config.get("ai_strict_json",False):
+            payload["response_format"]={"type":"json_schema","json_schema":{"name":"gold_decision","strict":True,"schema":{"type":"object","properties":{"action":{"type":"string","enum":["BUY","SELL","WAIT"]},"reason":{"type":"string"}},"required":["action","reason"],"additionalProperties":False}}}
+            payload["provider"]={"require_parameters":True}
+        fallback=config.get("fallback_model","").strip()
+        if fallback:
+            payload["models"]=[payload["model"],fallback];payload.pop("model")
         try:
+            started=__import__("time").monotonic()
             result=request_json(BASE+"/chat/completions",payload,self._headers(config),timeout=30)
             if isinstance(result,dict) and result.get("error"):
                 return diagnostic_error(body=result,stage=stage,secrets=self._secrets(config))
+            usage=result.get("usage") or {};elapsed=round((__import__("time").monotonic()-started)*1000)
+            metrics={"latency_ms":elapsed,"cost":number_or_none(usage.get("cost")),"tokens":usage.get("completion_tokens"),"reasoning_tokens":(usage.get("completion_tokens_details") or {}).get("reasoning_tokens")}
             choices=result.get("choices",[])
             if not choices: return {"ok":False,"code":200,"reason":stage+": رد بدون اختيارات."}
             item=choices[0]
             if item.get("error"): return diagnostic_error(body={"error":item["error"]},stage=stage,secrets=self._secrets(config))
             if item.get("finish_reason") in ("error","content_filter","length"):
-                return {"ok":False,"code":200,"reason":stage+": استجابة غير مكتملة ("+safe_text(item.get("finish_reason"))+")."}
+                return {"ok":False,"code":200,"kind":"incomplete" if item.get("finish_reason")=="length" else "rejected","reason":stage+": استجابة غير مكتملة ("+safe_text(item.get("finish_reason"))+").","metrics":metrics}
             raw=(item.get("message") or {}).get("content")
             return {"ok":True,"code":200,"content":raw,"model":safe_text(result.get("model"),self._secrets(config),100),
-                    "provider":safe_text(result.get("provider"),self._secrets(config),100)}
+                    "provider":safe_text(result.get("provider"),self._secrets(config),100),"metrics":metrics}
         except Exception as exc:
             return diagnostic_error(exc,stage=stage,secrets=self._secrets(config))
     def test_model(self,config):
@@ -179,4 +193,5 @@ class AIEngine:
         signal["model"]=result.get("model")
         signal["provider"]=result.get("provider")
         signal["code"]=result.get("code")
+        signal["metrics"]=result.get("metrics",{})
         return signal

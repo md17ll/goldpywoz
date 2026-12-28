@@ -1,4 +1,4 @@
-# Gold AI Bridge — 2.0.0 (Windows / Exness Standard)
+# Gold AI Bridge — 2.1.0 (Windows / Exness Standard)
 
 نسخة محلية على Windows x64 لربط بوت الذهب الحالي بمنصة MetaTrader 5. لا تحتاج إلى VPS أو MetaApi أو منفذ شبكة مفتوح. هذه نسخة تجربة تكامل: **التنفيذ على حساب Demo فقط، والحساب الحقيقي للقراءة فقط**. لا توجد ضمانات ربح أو حماية مطلقة من الخسارة.
 
@@ -46,7 +46,7 @@ python -m unittest discover -s tests -v
 
 ## برنامج التثبيت الرسمي للمشروع
 
-من GitHub Actions نزّل Gold-AI-Bridge-Setup-2.0.0.exe ثم ثبّته على Windows 10/11 x64. 
+من GitHub Actions نزّل Gold-AI-Bridge-Setup-2.1.0.exe ثم ثبّته على Windows 10/11 x64. 
 يُثبّت البرنامج للمستخدم الحالي دون صلاحيات المدير، ويتيح اختصار سطح المكتب والتشغيل مع تسجيل الدخول إلى ويندوز (اختياري).
 يستخدم مثبت Inno Setup معرف تطبيق ثابتاً للتحديث فوق التثبيت السابق. بيانات %LOCALAPPDATA%\GoldAIBridge لا يحذفها المثبت أو برنامج إلغاء التثبيت.
 أغلق البرنامج يدوياً قبل التحديث أو إلغاء التثبيت؛ لا تغلق المنصة أو صفقاتك تلقائياً. بدء البرنامج مع Windows لا يفعّل التداول من تلقاء نفسه.
@@ -70,3 +70,14 @@ python -m unittest discover -s tests -v
 - Added real MT5 chart, positions and seven-day exits, optional daily entry count limit and 60-second default cooldown. Risk inputs must still be set explicitly; existing limits and encrypted settings are kept. Real account stays read-only. Only one gold position/order at a time; stop prevents new orders, emergency closes only own Demo positions. Broker gaps/slippage can exceed configured risk.
 - No manual analysis button in the main UI. Trading must be consciously started; it never auto-starts after restart.
 - CI tests native MT5 import, frozen Tk page navigation and DPAPI, installer/reinstall and persistence; live broker execution remains to be verified on a user Demo account.
+
+### 2.1.0 — Gold AI Trading Terminal
+- Manual BUY/SELL and selected-position close from Windows, Demo only. Manual order pauses automated entry, same broker preflight and risk-sized lot, one position/order at a time; no repeated uncertain requests. MT5 must remain running.
+- M1/M5/M15/M30/H1/H4 closed-bar chart with pan/zoom, EMA20, support/resistance range, volume, entry/SL/TP overlays; new navigation, filtered refresh and readable execution journal.
+- Local Micro/Momentum/Reversal/Breakout/Range/Scalping rules, SmartScalp/SmartAuto local candidate plus AI confirmation. Scalp opportunity polling up to every 5 seconds (one decision per completed candle); independent exit monitor approximately 0.7 seconds while a managed position is open. Timing depends on MT5, Windows and network.
+- User-configurable estimated net-profit exit, holding time, break-even and trailing protection; zero disables. Entry policy frozen for each newly identified app position. No guaranteed gain, fill price or loss ceiling. Broker SL/TP remain if app exits. Older/unidentified positions are not assigned new policies retroactively.
+- Drawdown of realized bot P/L today, losing exit streak, entry count, cooldown, spread, deviation, AI call count and UTC session protections.
+- News guard imports a user-maintained JSON file; not a live economic-calendar integration. Example structure (replace with verified actual data): `{"source":"source name","valid_from_utc":"2026-12-28T00:00:00Z","valid_to_utc":"2026-12-29T00:00:00Z","events":[]}`. Each event has utc (ISO timestamp), currency, importance (low/medium/high), title. Invalid or expired coverage blocks new entries if enabled. No invented event data.
+- Trade memory ranks candidates using confirmed average realized outcomes after 20 closed positions per strategy/account. No neural retraining, auto risk escalation or automatic strategy parameter changes. Paper uses live quotes and local rules, no broker sends; estimates transaction costs. Historical lab uses completed M1/M5/M15/H1 OHLC, chronological 70/30 periods, conservative ambiguous-stop policy, estimated spread/slippage/fees; not exact tick replay, AI testing, optimization or validation of future returns. Historical result does not simulate news, trailing or all live gates.
+- OpenRouter configurable low reasoning, strict JSON and optional explicitly selected fallback; logical daily analysis-call cap is not a monetary budget. Truncated responses skip candles; repeated failures pause execution. Telegram edits its own control panel and includes exit/risk/learning/paper/calendar status.
+- In-place installer preserves data and DPAPI keys. No real-money order execution; no automatic restart of trading. Test on Demo only.

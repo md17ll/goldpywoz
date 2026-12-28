@@ -13,7 +13,7 @@ MAIN=keyboard([[("▶️ التحكم بالتداول","menu_gold")],
                [("⚙️ الاستراتيجيات","menu_strategies")],
                [("🛡️ إدارة المخاطر والأمان","menu_risk")],
                [("📊 الإحصائيات","menu_stats"),("📋 الصفقات","menu_positions")],
-               [("⚙️ حساب MT5","menu_mt5")],
+               [("⚙️ حساب MT5","menu_mt5")],[("إدارة الخروج","menu_exit"),("ذاكرة النتائج / Paper","menu_lab")],
                [("🔍 تشخيص النظام","health"),("🧠 OpenRouter","menu_ai")]])
 RISK_FIELDS={
     "risk_budget":("المخاطرة لكل صفقة",0.0,100000.0),
@@ -21,11 +21,22 @@ RISK_FIELDS={
     "daily_profit_limit":("حد الربح اليومي (0 = إلغاء)",0.0,100000.0),
     "max_lot":("الحد الأقصى للوت",0.000001,100.0),
     "max_spread":("أقصى سبريد بوحدة السعر",0.000001,100.0),
-    "interval":("فترة فحص الفرص (ثانية)",30.0,3600.0),
+    "interval":("فترة فحص الفرص (ثانية)",5.0,3600.0),
     "max_daily_trades":("حد مرات الدخول يومياً (0 = إلغاء)",0.0,1000.0),
     "cooldown_seconds":("تهدئة بعد الدخول (ثانية)",0.0,3600.0),
 }
 
+EXIT_FIELDS={
+    "scalp_profit_usd":("هدف الربح الصافي التقديري USD",0,100000),
+    "max_hold_seconds":("أقصى مدة ثوانٍ",0,86400),
+    "exit_fee_buffer_usd":("احتياط تكلفة الخروج USD",0,100000),
+    "break_even_usd":("ربح نقل الوقف للتعادل USD",0,100000),
+    "trailing_start_usd":("ربح بدء الوقف المتحرك USD",0,100000),
+    "trailing_distance":("مسافة الوقف المتحرك (سعر)",0,100000),
+}
+RISK_FIELDS.update({"max_loss_streak":("حد الخسائر المتتالية",0,100),"max_drawdown_usd":("تراجع صافي اليوم USD",0,100000),"max_deviation_points":("أقصى انحراف نقاط",0,1000),"max_daily_ai_calls":("حد طلبات AI اليومية",0,100000)})
+RISK_FIELDS.update(EXIT_FIELDS)
+INTEGER_FIELDS=("interval","max_daily_trades","cooldown_seconds","max_hold_seconds","max_loss_streak","max_deviation_points","max_daily_ai_calls")
 class TelegramAPIError(RuntimeError):
     def __init__(self,code,description):
         self.code=code;self.description=description
@@ -195,6 +206,7 @@ class Telegram:
         title,desc,mode=CATALOG.get(c["school"],CATALOG["ICT"])
         text=f"👑 التداول الآلي | XAUUSDm\n\nالاستراتيجية: {title}\nالمحرك: {mode}\nالتداول: {'Demo نشط' if enabled else 'متوقف'}\n\nآخر قرار: {s['action']}\n{self._safe(s['reason'],1200)}"
         if requires_ai(c["school"]): text+="\nالنموذج: "+c["model"]
+        text+="\nمراقبة الخروج: "+self.controller.monitor_status
         if notice: text+="\n\n"+notice
         return self.render(text,self.gold_keys())
     def ai_keys(self):
@@ -214,10 +226,18 @@ class Telegram:
             [("حد الربح","risk:daily_profit_limit"),("أقصى لوت","risk:max_lot")],
             [("أقصى سبريد","risk:max_spread"),("فترة الفحص","risk:interval")],
             [("حد الدخول اليومي","risk:max_daily_trades"),("فترة التهدئة","risk:cooldown_seconds")],
-            [("⏹ إيقاف التداول","stop"),("🚨 إغلاق طوارئ Demo","emergency_confirm")],BACK_ROW])
+            [("حد سلسلة الخسارة","risk:max_loss_streak"),("تراجع صافي اليوم","risk:max_drawdown_usd")],[("الانحراف","risk:max_deviation_points"),("حد طلبات AI","risk:max_daily_ai_calls")],[("إدارة الخروج","menu_exit"),("الجلسات والأخبار","menu_calendar")],[("⏹ إيقاف التداول","stop"),("🚨 إغلاق طوارئ Demo","emergency_confirm")],BACK_ROW])
     def risk_page(self,notice=""):
         c=self.settings.snapshot()
         return self.render(f"🛡️ إدارة المخاطر (Demo فقط)\n\nالمخاطرة: {c['risk_budget']} USD\nحد الخسارة: {c['max_daily_loss']} USD\nحد الربح: {c['daily_profit_limit']} USD\nأقصى لوت: {c['max_lot']}\nأقصى سبريد: {c['max_spread']}\nالفاصل: {c['interval']} ثانية\nحد الدخول: {c.get('max_daily_trades',0)}\nالتهدئة: {c.get('cooldown_seconds',60)} ثانية\n\nالحالة: {'مضبوطة' if risk_config_valid(c) else 'تحتاج ضبط الحدود'}\nأي تعديل يوقف فتح صفقات جديدة."+("\n\n"+notice if notice else ""),self.risk_keys())
+    def exit_page(self,notice=""):
+        c=self.settings.snapshot()
+        return self.render("إدارة الخروج · Demo\n"+"\n".join(f"{label}: {c[k]}" for k,(label,_,_) in EXIT_FIELDS.items())+"\n0 يعطّل الخاصية. سياسة الصفقات القائمة لا تتغير.\n"+notice,keyboard([[(label,"risk:"+k)] for k,(label,_,_) in EXIT_FIELDS.items()]+[[("رجوع للمخاطر","menu_risk")],BACK_ROW]))
+    def lab_page(self,notice=""):
+        p=self.controller.paper_status();account=self.controller.bridge.expected_login
+        stats=self.journal.learning_stats(account) if account else []
+        report="\n".join(f"{r['school']}: {r['count']} | {r['net']:+.2f} USD | {'مؤهل' if r['count']>=20 else 'بيانات قليلة'}" for r in stats) or "لا توجد نتائج مؤكدة لهذا الحساب"
+        return self.render(f"Paper (محاكاة) | {'نشط' if p['active'] else 'متوقف'}\n{p['reason']}\n{p['count']} إغلاقات | {p['net']:+.2f} USD\n\nذاكرة النتائج\n{report}\n{notice}",keyboard([[("تحديث","menu_lab"),("إيقاف Paper","paper_stop")],[("تشغيل Paper","paper_start_confirm")],BACK_ROW]))
     def _long(self,title,markup,work,format_result,final_markup=None,parallel=False,important=False):
         if not parallel:
             with self.worker_lock:
@@ -308,9 +328,21 @@ class Telegram:
             markup=keyboard([[("🔄 تحديث",action)],BACK_ROW])
             self._long("⏳ قراءة بيانات الحساب...",keyboard([BACK_ROW]),get_info,formatter,markup)
         elif action=="menu_risk": self.risk_page()
+        elif action=="menu_exit":self.exit_page()
+        elif action=="menu_lab":self.lab_page()
+        elif action=="menu_calendar":
+            from market_guard import entry_guard
+            self.render(f"الجلسة UTC: {c['session_start_utc']}–{c['session_end_utc']} | {'مفعلة' if c['session_enabled'] else 'متوقفة'}\nالأخبار المستوردة: {'مفعلة' if c['news_enabled'] else 'متوقفة'}\n{entry_guard(c) or 'لا مانع من مرشح الجلسة/الأخبار'}\nتعديل التقويم من ويندوز.",keyboard([[("تحديث","menu_calendar"),("رجوع للمخاطر","menu_risk")],BACK_ROW]))
+        elif action=="paper_start_confirm":
+            self.render("تشغيل محاكاة محلية بدون إرسال أوامر؟",keyboard([[("تأكيد","paper_start")],[("رجوع","menu_lab")]]))
+        elif action=="paper_start":
+            try:self.controller.start_paper();self.lab_page("بدأ Paper؛ الدخول الحقيقي التجريبي متوقف.")
+            except Exception as exc:self.lab_page(self._safe(str(exc),500))
+        elif action=="paper_stop":
+            self.controller.stop_paper();self.lab_page("أوقفنا فتح محاكاة جديدة. أغلق المركز من ويندوز عند الحاجة.")
         elif action.startswith("risk:") and action[5:] in RISK_FIELDS:
             key=action[5:];label,minimum,maximum=RISK_FIELDS[key]
-            self.render(f"✏ {label}\nالقيمة الحالية: {c[key]}\nأرسل الرقم الجديد.",keyboard([[("↩️ رجوع","menu_risk")]]),input_state=("risk",key))
+            self.render(f"✏ {label}\nالقيمة الحالية: {c[key]}\nأرسل الرقم الجديد.",keyboard([[("↩️ رجوع","menu_exit" if key in EXIT_FIELDS else "menu_risk")]]),input_state=("risk",key))
         elif action=="emergency_confirm":
             self.render("🚨 إيقاف التداول وإغلاق صفقات البوت التجريبية فقط؟\nلا تغلق هذه العملية الصفقات اليدوية أو الحقيقية.",keyboard([[("تأكيد الإغلاق","emergency")],[("↩️ رجوع","menu_risk")]]))
         elif action=="emergency":
@@ -330,13 +362,14 @@ class Telegram:
             digits=str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫","01234567890123456789.")
             try:
                 value=float(text.translate(digits).replace(",","."))
-                if not math.isfinite(value) or not minimum<=value<=maximum or (key in ("interval","max_daily_trades","cooldown_seconds") and int(value)!=value):raise ValueError()
-                if key in ("interval","max_daily_trades","cooldown_seconds"):value=int(value)
+                if not math.isfinite(value) or not minimum<=value<=maximum or (key in INTEGER_FIELDS and int(value)!=value):raise ValueError()
+                if key in INTEGER_FIELDS:value=int(value)
                 c=self.settings.snapshot();c[key]=value
                 if c["risk_budget"]>0 and c["max_daily_loss"]>0 and c["risk_budget"]>c["max_daily_loss"]:raise ValueError()
+                if c.get("trailing_start_usd",0)>0 and c.get("trailing_distance",0)<=0:raise ValueError()
             except ValueError:
-                self.render("القيمة غير صالحة أو المخاطرة تتجاوز حد الخسارة. أرسل رقماً صحيحاً.",keyboard([[("↩️ رجوع","menu_risk")]]),input_state=state);return
-            self.controller.configure({key:value});self.risk_page("تم حفظ "+label+". التداول متوقف.")
+                self.render("القيمة غير صالحة أو المخاطرة تتجاوز حد الخسارة. أرسل رقماً صحيحاً.",keyboard([[("↩️ رجوع","menu_exit" if key in EXIT_FIELDS else "menu_risk")]]),input_state=state);return
+            self.controller.configure({key:value});(self.exit_page if key in EXIT_FIELDS else self.risk_page)("تم حفظ "+label+". التداول متوقف.")
 
 if __name__=="__main__":
     print("Gold AI Bridge runs locally on Windows. Run desktop.py. Do not start a second Telegram poller.")

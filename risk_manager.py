@@ -13,7 +13,15 @@ def risk_config_valid(c):
     interval=c.get("interval",60)
     count=c.get("max_daily_trades",0); cooldown=c.get("cooldown_seconds",60)
     if type(count) is not int or not 0<=count<=1000 or type(cooldown) is not int or not 0<=cooldown<=3600: return False
-    return (c["risk_budget"]<=c["max_daily_loss"] and type(target) in (int,float) and math.isfinite(target) and target>=0 and type(interval) in (int,float) and 30<=interval<=3600)
+    for key,default,maximum in (("max_loss_streak",0,100),("max_deviation_points",10,1000),("max_hold_seconds",0,86400),("session_start_utc",0,23),("session_end_utc",24,24),("news_before_min",15,240),("news_after_min",15,240),("max_daily_ai_calls",0,100000)):
+        value=c.get(key,default)
+        if type(value) is not int or not 0<=value<=maximum:return False
+    for key in ("max_drawdown_usd","scalp_profit_usd","exit_fee_buffer_usd","break_even_usd","trailing_start_usd","trailing_distance","paper_fee_usd"):
+        value=c.get(key,0)
+        if type(value) not in (int,float) or not math.isfinite(value) or value<0:return False
+    if c.get("trailing_start_usd",0)>0 and c.get("trailing_distance",0)<=0:return False
+    if c.get("session_enabled") and c.get("session_start_utc",0)==c.get("session_end_utc",24): return False
+    return (c["risk_budget"]<=c["max_daily_loss"] and type(target) in (int,float) and math.isfinite(target) and target>=0 and type(interval) in (int,float) and 5<=interval<=3600)
 
 def floor_volume(value, step):
     v, s = Decimal(str(value)), Decimal(str(step))

@@ -8,7 +8,15 @@ ROOT.mkdir(parents=True, exist_ok=True)
 DEFAULTS = {"owner_id": "", "telegram_token": "", "openrouter_key": "",
             "model": "openrouter/auto", "school": "ICT", "terminal_path": "",
             "risk_budget": 0.0, "max_daily_loss": 0.0, "daily_profit_limit": 0.0,
-            "max_daily_trades": 0, "cooldown_seconds": 60, "remote_demo_enabled": False, "max_lot": 0.01, "max_spread": 0.5, "interval": 60}
+            "max_daily_trades": 0, "cooldown_seconds": 60,
+            "max_loss_streak": 0, "max_drawdown_usd": 0.0, "max_deviation_points": 10,
+            "scalp_profit_usd": 0.0, "max_hold_seconds": 0, "exit_fee_buffer_usd": 0.0,
+            "break_even_usd": 0.0, "trailing_start_usd": 0.0, "trailing_distance": 0.0,
+            "session_enabled": False, "session_start_utc": 0, "session_end_utc": 24,
+            "news_enabled": False, "news_file": "", "news_before_min": 15, "news_after_min": 15,
+            "ai_low_reasoning": True, "ai_strict_json": False, "fallback_model": "",
+            "chart_frame": "M5", "paper_fee_usd": 0.0,
+            "max_daily_ai_calls": 0, "remote_demo_enabled": False, "max_lot": 0.01, "max_spread": 0.5, "interval": 60}
 SECRET_KEYS = {"telegram_token", "openrouter_key"}
 
 class Blob(ctypes.Structure):

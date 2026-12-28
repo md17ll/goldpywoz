@@ -50,6 +50,11 @@ def system_report(controller,telegram_state=None,check_key=True,check_model=Fals
     add("التداول","WARN" if enabled else "PASS","Demo نشط" if enabled else "متوقف؛ لا يوجد تنفيذ آلي")
     school=cfg.get("school","ICT")
     add("محرك الاستراتيجية","PASS" if school in CATALOG else "FAIL",CATALOG.get(school,("غير معروفة","",""))[0])
+    from market_guard import entry_guard
+    guard=entry_guard(cfg);add("الجلسة والأخبار","WARN" if guard else "PASS",guard or "لا حظر دخول من هذه المرشحات")
+    add("مراقب الخروج","PASS" if bridge.connected else "WARN",controller.monitor_status)
+    add("طلبات AI اليوم","PASS",str(journal.ai_count())+" / "+str(cfg.get("max_daily_ai_calls") or "غير محدد"))
+    if getattr(controller,"last_ai_metrics",{}):add("آخر طلب AI","PASS",str(controller.last_ai_metrics))
     if check_key:
         result=controller.ai.key_status(cfg); add("مفتاح OpenRouter","PASS" if result.get("ok") else "FAIL" if requires_ai(school) else "WARN",key_summary(result))
     if check_model:

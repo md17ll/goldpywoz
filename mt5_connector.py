@@ -1,5 +1,6 @@
 """Windows-only official MetaTrader 5 adapter: no fabricated status, quotes, or P&L."""
 import threading, time, math, datetime
+from market_guard import entry_guard
 from risk_manager import calculate_volume, trade_levels, atr, risk_config_valid, positive
 
 SYMBOL="XAUUSDm"
@@ -104,7 +105,14 @@ class GoldMT5Connector:
             if not tick or not positive(tick.bid) or not positive(tick.ask) or tick.ask<tick.bid or not 0<=time.time()-tick.time<=30:
                 raise BridgeError("Quote unavailable or stale.")
             if not 0<=time.time()-frames["M1"][-1]["time"]<=150: raise BridgeError("Completed candle is stale.")
-            return {"symbol":SYMBOL,"bid":float(tick.bid),"ask":float(tick.ask),"quote_time":int(tick.time),"candles":frames}
+            data={"symbol":SYMBOL,"bid":float(tick.bid),"ask":float(tick.ask),"quote_time":int(tick.time),"candles":frames}
+            if hasattr(api,"copy_ticks_from") and hasattr(api,"COPY_TICKS_INFO"):
+                try:
+                    raw=api.copy_ticks_from(SYMBOL,datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=8),128,api.COPY_TICKS_INFO)
+                    if raw is not None:
+                        data["ticks"]=[{"bid":float(x["bid"]),"ask":float(x["ask"]),"time_msc":int(x["time_msc"])} for x in raw if positive(x["bid"]) and positive(x["ask"]) and x["ask"]>=x["bid"] and 0<=time.time()-float(x["time_msc"])/1000<=8][-24:]
+                except Exception:pass
+            return data
     def daily_pnl(self):
         with self.lock:
             self._account()
@@ -116,12 +124,29 @@ class GoldMT5Connector:
             pnl=sum(float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0)) for d in own)
             exits=sum(1 for d in own if d.entry in (self.api.DEAL_ENTRY_OUT,self.api.DEAL_ENTRY_INOUT,self.api.DEAL_ENTRY_OUT_BY))
             entries=[d for d in own if d.entry in (getattr(self.api,"DEAL_ENTRY_IN",0),self.api.DEAL_ENTRY_INOUT)]
-            return {"net":pnl,"closed_deals":exits,
+            cum=peak=drawdown=0.0; streak=0
+            totals={}
+            ordered=sorted(own,key=lambda d:(getattr(d,"time_msc",getattr(d,"time",0)*1000),getattr(d,"ticket",0)))
+            for d in ordered:
+                net=float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0))
+                cum+=net;peak=max(peak,cum);drawdown=max(drawdown,peak-cum)
+                pid=getattr(d,"position_id",None)
+                if pid:totals[pid]=totals.get(pid,0)+net
+            closed_ids=[]
+            for d in reversed(ordered):
+                pid=getattr(d,"position_id",None)
+                if pid and d.entry in (self.api.DEAL_ENTRY_OUT,self.api.DEAL_ENTRY_INOUT,self.api.DEAL_ENTRY_OUT_BY) and pid not in closed_ids:closed_ids.append(pid)
+            for pid in closed_ids:
+                if totals[pid]<0:streak+=1
+                else:break
+            return {"net":pnl,"closed_deals":exits,"drawdown":drawdown,"loss_streak":streak,
                     "entries":len({getattr(d,"order",getattr(d,"ticket",idx)) for idx,d in enumerate(entries)}),
                     "last_entry":max((int(getattr(d,"time",0)) for d in entries),default=0)}
     def _limits(self,config):
         daily=self.daily_pnl(); pnl=daily["net"]
         if not math.isfinite(pnl): raise BridgeError("Daily P&L unavailable.")
+        if config.get("max_loss_streak",0) and daily["loss_streak"]>=config["max_loss_streak"]:raise BridgeError("Consecutive loss guard reached.")
+        if config.get("max_drawdown_usd",0) and daily["drawdown"]>=config["max_drawdown_usd"]:raise BridgeError("Daily realized drawdown guard reached.")
         if pnl<=-config["max_daily_loss"]: raise BridgeError("Daily loss threshold reached.")
         target=config.get("daily_profit_limit",0)
         if positive(target) and pnl>=target: raise BridgeError("Daily profit threshold reached.")
@@ -153,15 +178,16 @@ class GoldMT5Connector:
                               "volume":float(getattr(d,"volume",0)),"price":float(getattr(d,"price",0)),
                               "profit":float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0))})
             return {"positions":current,"exits":sorted(exits,key=lambda x:x["time"],reverse=True)[:100],"daily":self.daily_pnl()}
-    def chart(self):
+    def chart(self,frame="M5",count=48):
         with self.lock:
             self._account()
-            rows=self.api.copy_rates_from_pos(SYMBOL,self.api.TIMEFRAME_M5,1,48)
+            if frame not in ("M1","M5","M15","M30","H1","H4"):raise BridgeError("Invalid timeframe.")
+            rows=self.api.copy_rates_from_pos(SYMBOL,getattr(self.api,"TIMEFRAME_"+frame),1,min(240,max(2,int(count))))
             if rows is None or len(rows)<2: return []
             result=[]
             for row in rows:
                 candle={k:float(row[k]) for k in ("open","high","low","close")}
-                candle["time"]=int(row["time"])
+                candle["time"]=int(row["time"]);candle["tick_volume"]=int(row["tick_volume"])
                 if all(math.isfinite(x) and x>0 for x in candle.values()) and candle["high"]>=max(candle["open"],candle["close"],candle["low"]) and candle["low"]<=min(candle["open"],candle["close"]): result.append(candle)
             return result
     def auto_gate(self, config):
@@ -171,6 +197,8 @@ class GoldMT5Connector:
             if a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO or a.currency!="USD" or not self.snapshot()["trade_allowed"]:
                 raise BridgeError("Demo USD account and Algo Trading required.")
             if not risk_config_valid(config): raise BridgeError("Invalid risk configuration.")
+            guard=entry_guard(config)
+            if guard:return guard
             pnl,blocked=self._limits(config)
             if blocked: return blocked
             positions=self.api.positions_get(symbol=SYMBOL)
@@ -191,6 +219,8 @@ class GoldMT5Connector:
             if a.currency!="USD": raise BridgeError("Demo risk controls currently require USD account currency.")
             if not self.snapshot()["trade_allowed"]: raise BridgeError("Enable Algo Trading and Python API access in MT5.")
             if not risk_config_valid(config): raise BridgeError("Set explicit positive risk and loss limits before trading.")
+            guard=entry_guard(config)
+            if guard:raise BridgeError(guard)
             pnl,blocked=self._limits(config)
             if blocked: raise BridgeError(blocked)
             positions=api.positions_get(symbol=SYMBOL)
@@ -202,11 +232,11 @@ class GoldMT5Connector:
             if not positive(tick.ask) or not positive(tick.bid) or tick.ask<tick.bid or tick.ask-tick.bid>config["max_spread"]:
                 raise BridgeError("Invalid quote or spread exceeds limit.")
             if action not in ("BUY","SELL"): raise BridgeError("Invalid direction.")
-            volatility=atr(market["candles"]["M5"])
+            volatility=atr(market["candles"].get("M1" if market.get("scalp") else "M5",[]))
             if volatility is None: raise BridgeError("Insufficient volatility data.")
             order_type=api.ORDER_TYPE_BUY if action=="BUY" else api.ORDER_TYPE_SELL
             price=float(tick.ask if action=="BUY" else tick.bid)
-            levels=trade_levels(action,price,volatility*1.5,(info.trade_stops_level+2)*info.point+float(tick.ask-tick.bid),info.digits)
+            levels=trade_levels(action,price,volatility*(1.0 if market.get("scalp") else 1.5),(info.trade_stops_level+2)*info.point+float(tick.ask-tick.bid),info.digits)
             if not levels: raise BridgeError("Invalid stop levels.")
             sl,tp=levels
             loss=api.order_calc_profit(order_type,SYMBOL,1.0,price,sl)
@@ -214,9 +244,14 @@ class GoldMT5Connector:
             budget=min(config["risk_budget"],config["max_daily_loss"]+pnl)
             volume=calculate_volume(budget,abs(loss),info.volume_min,info.volume_max,info.volume_step,config["max_lot"])
             if volume is None: raise BridgeError("Minimum lot exceeds risk limit.")
+            desired=market.get("manual_lot",0)
+            if desired:
+                from risk_manager import floor_volume
+                if not positive(desired) or desired>volume+1e-10 or desired<info.volume_min or abs(floor_volume(desired,info.volume_step)-desired)>1e-9:raise BridgeError("Requested lot exceeds risk or broker volume step.")
+                volume=float(desired)
             fill=api.ORDER_FILLING_FOK if info.filling_mode & 1 else api.ORDER_FILLING_IOC if info.filling_mode & 2 else api.ORDER_FILLING_RETURN
             req={"action":api.TRADE_ACTION_DEAL,"symbol":SYMBOL,"volume":volume,"type":order_type,
-                 "price":price,"sl":sl,"tp":tp,"deviation":10,"magic":MAGIC,"comment":"GoldAI demo",
+                 "price":price,"sl":sl,"tp":tp,"deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"comment":"GoldAI demo",
                  "type_time":api.ORDER_TIME_GTC,"type_filling":fill}
             check=api.order_check(req)
             if not check or check.retcode!=0: raise BridgeError(f"Broker rejected preflight ({getattr(check,'retcode','none')}).")
@@ -229,10 +264,119 @@ class GoldMT5Connector:
             positions=api.positions_get(symbol=SYMBOL);orders=api.orders_get(symbol=SYMBOL)
             if positions is None or orders is None or positions or orders:raise BridgeError("Position/order state changed before submission.")
             if not allowed(): raise BridgeError("Trading stopped before submission.")
-            result=api.order_send(req)
+            start=time.monotonic();result=api.order_send(req);latency_ms=round((time.monotonic()-start)*1000)
             if result is None: raise BridgeError("Uncertain order result. Inspect MT5; do not retry.")
             if result.retcode!=api.TRADE_RETCODE_DONE: raise BridgeError(f"Order not confirmed (retcode {result.retcode}); inspect terminal.")
-            return {"order":int(result.order),"deal":int(result.deal),"volume":float(result.volume),"price":float(result.price),"sl":sl,"tp":tp}
+            position_id=0
+            try:
+                deals=api.history_deals_get(ticket=int(result.deal))
+                if deals:position_id=int(deals[0].position_id)
+            except Exception:pass
+            if not position_id:
+                try:
+                    own=[p for p in (api.positions_get(symbol=SYMBOL) or []) if p.magic==MAGIC]
+                    if len(own)==1:position_id=int(getattr(own[0],"identifier",own[0].ticket))
+                except Exception:pass
+            return {"order":int(result.order),"deal":int(result.deal),"volume":float(result.volume),"price":float(result.price),"sl":sl,"tp":tp,"position":position_id,"account":str(a.login),"requested_price":price,"latency_ms":latency_ms,"point":float(info.point),"slippage":abs(float(result.price)-price)}
+    def _demo_account(self):
+        a,t=self._account()
+        if a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO or a.currency!="USD":raise BridgeError("Demo USD account required.")
+        if not (a.trade_allowed and a.trade_expert and t.trade_allowed and not t.tradeapi_disabled):raise BridgeError("Trading permission unavailable.")
+        return a,t
+    def quote(self):
+        with self.lock:
+            self._account();t=self.api.symbol_info_tick(SYMBOL)
+            if not t or not positive(t.bid) or not positive(t.ask) or t.ask<t.bid or not 0<=time.time()-t.time<=10:raise BridgeError("Stale quote.")
+            return {"bid":float(t.bid),"ask":float(t.ask),"time":int(t.time)}
+    def contract(self):
+        with self.lock:
+            self._account();i=self.api.symbol_info(SYMBOL)
+            if i is None or not positive(getattr(i,"trade_contract_size",None)):raise BridgeError("Broker contract details unavailable.")
+            return {"size":float(i.trade_contract_size),"min":float(i.volume_min),"max":float(i.volume_max),"step":float(i.volume_step),"point":float(i.point),"digits":int(i.digits),"stops":int(i.trade_stops_level)}
+    def historical(self,days):
+        """Read historical closed bars. Do not query or submit orders."""
+        with self.lock:
+            self._account()
+            data={}
+            for name,minutes in (("M1",1),("M5",5),("M15",15),("H1",60)):
+                count=min(16000,int(days*1440/minutes)+70)
+                rows=self.api.copy_rates_from_pos(SYMBOL,getattr(self.api,"TIMEFRAME_"+name),1,count)
+                if rows is None or len(rows)<60:raise BridgeError("Insufficient history for "+name)
+                converted=[]
+                for row in rows:
+                    item={k:int(row[k]) if k in ("time","tick_volume") else float(row[k]) for k in ("time","open","high","low","close","tick_volume")}
+                    try:item["spread"]=int(row["spread"])
+                    except (KeyError,ValueError,TypeError,IndexError):item["spread"]=0
+                    converted.append(item)
+                data[name]=converted
+            return data
+    def managed_positions(self):
+        """Lightweight read for independent exit worker."""
+        with self.lock:
+            a,t=self._account()
+            if a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO or a.currency!="USD":return []
+            positions=self.api.positions_get(symbol=SYMBOL)
+            if positions is None:raise BridgeError("Position state unavailable.")
+            return [{"account":str(a.login),"position":int(getattr(p,"identifier",p.ticket)),"ticket":int(p.ticket),
+                     "side":"BUY" if p.type==self.api.POSITION_TYPE_BUY else "SELL","volume":float(p.volume),"price":float(p.price_open),
+                     "profit":float(p.profit),"swap":float(getattr(p,"swap",0)),"sl":float(p.sl),"tp":float(p.tp),"time":int(p.time)}
+                    for p in positions if getattr(p,"magic",None)==MAGIC]
+    def deal_costs(self,position):
+        with self.lock:
+            self._account();deals=self.api.history_deals_get(position=int(position))
+            if deals is None or not len(deals):return None
+            return sum(float(d.commission)+float(getattr(d,"fee",0)) for d in deals)
+    def position_outcome(self,position):
+        with self.lock:
+            self._account()
+            pos=self.api.positions_get(symbol=SYMBOL)
+            if pos is None or any(int(getattr(p,"identifier",p.ticket))==int(position) for p in pos):return None
+            deals=self.api.history_deals_get(position=int(position))
+            if deals is None or not any(d.entry in (self.api.DEAL_ENTRY_OUT,self.api.DEAL_ENTRY_INOUT,self.api.DEAL_ENTRY_OUT_BY) for d in deals):return None
+            return sum(float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0)) for d in deals)
+    def _own_position(self,ticket):
+        a,t=self._demo_account()
+        rows=self.api.positions_get(symbol=SYMBOL)
+        if rows is None:raise BridgeError("Position state unavailable.")
+        p=next((x for x in rows if int(x.ticket)==int(ticket) and x.magic==MAGIC),None)
+        if p is None:raise BridgeError("No matching position owned by this app.")
+        return a,p
+    def close_demo(self,ticket,journal,config,reason):
+        """Close a specific app-owned Demo position; no retry of uncertain requests."""
+        with self.lock:
+            a,p=self._own_position(ticket);api=self.api;q=self.quote();info=api.symbol_info(SYMBOL)
+            if info is None:raise BridgeError("Symbol info unavailable.")
+            sell=p.type==api.POSITION_TYPE_BUY
+            fill=api.ORDER_FILLING_FOK if info.filling_mode&1 else api.ORDER_FILLING_IOC if info.filling_mode&2 else api.ORDER_FILLING_RETURN
+            req={"action":api.TRADE_ACTION_DEAL,"position":p.ticket,"symbol":SYMBOL,"volume":p.volume,
+                 "type":api.ORDER_TYPE_SELL if sell else api.ORDER_TYPE_BUY,"price":q["bid"] if sell else q["ask"],
+                 "deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"type_filling":fill,"type_time":api.ORDER_TIME_GTC,"comment":"GoldAI demo exit"}
+            check=api.order_check(req)
+            if not check or check.retcode!=0:raise BridgeError("Close preflight rejected.")
+            fresh,fp=self._own_position(ticket)
+            if int(fresh.login)!=int(a.login) or fp.volume!=p.volume:raise BridgeError("Position changed before close.")
+            if not journal.reserve_close(a.login,getattr(p,"identifier",p.ticket)):raise BridgeError("Close already attempted; inspect MT5 before another request.")
+            result=api.order_send(req)
+            if result is None or result.retcode!=api.TRADE_RETCODE_DONE:raise BridgeError("Close not confirmed; inspect MT5. No automatic retry.")
+            return {"ticket":int(ticket),"reason":reason,"deal":int(result.deal),"price":float(result.price)}
+    def tighten_stop(self,ticket,stop):
+        """Only improve protection, keep TP, verify broker limits and live account."""
+        with self.lock:
+            a,p=self._own_position(ticket);api=self.api;info=api.symbol_info(SYMBOL);q=self.quote()
+            if info is None or not positive(stop):return False
+            direction=1 if p.type==api.POSITION_TYPE_BUY else -1
+            stop=round(float(stop),info.digits)
+            distance=(max(info.trade_stops_level,getattr(info,"trade_freeze_level",0))+2)*info.point
+            if direction==1 and (stop>=q["bid"]-distance or (p.sl and stop<=p.sl+info.point)):return False
+            if direction==-1 and (stop<=q["ask"]+distance or (p.sl and stop>=p.sl-info.point)):return False
+            req={"action":api.TRADE_ACTION_SLTP,"position":p.ticket,"symbol":SYMBOL,"sl":stop,"tp":p.tp,"magic":MAGIC}
+            check=api.order_check(req)
+            if not check or check.retcode!=0:return False
+            fresh,fp=self._own_position(ticket)
+            if int(fresh.login)!=int(a.login) or fp.sl!=p.sl or fp.tp!=p.tp:return False
+            result=api.order_send(req)
+            if result is None or result.retcode!=api.TRADE_RETCODE_DONE:raise BridgeError("Stop modification not confirmed; inspect MT5.")
+            return True
     def emergency_close(self):
         """Close only our own demo positions; do not close manual trades."""
         with self.lock:
