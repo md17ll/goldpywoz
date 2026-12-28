@@ -1,9 +1,20 @@
 """Deterministic, closed-candle strategy prototypes; no performance promises."""
-import math
+import math, datetime
+from statistics import mean, pstdev
 from risk_manager import atr
 from ai_engine import SCHOOLS
 
 CATALOG={
+    "LocalAuto":("التداول التلقائي","يفحص القواعد المحلية المناسبة لحالة السوق؛ يرفض التعارض ويتطلب أدلة من عائلتين مختلفتين.","محلي"),
+    "SessionBreakout":("زمني · Opening Range","اختراق نطاق أول 30 دقيقة من جلسة UTC مع اتجاه M15.","محلي"),
+    "MultiTimeframe":("Multi-Timeframe","اتفاق الاتجاه M5/M15/H1 واختراق آخر شمعة.","محلي"),
+    "TrendFollowing":("Trend Following","اتجاه EMA مع اختراق نطاق سابق وتأكيد قوة الشمعة.","محلي"),
+    "EMAPullback":("EMA Pullback","ارتداد من المتوسط بعد تصحيح في اتجاه قائم.","محلي"),
+    "BollingerBands":("Bollinger Reversal","عودة داخل نطاق الانحراف المعياري بعد تجاوزه في سوق عرضي.","محلي"),
+    "RSIDivergence":("RSI Divergence","اختلاف الزخم بين قاعين أو قمتين مع شمعة تأكيد.","محلي"),
+    "MACDMomentum":("MACD Momentum","تقاطع خط MACD وإشارته مع اتجاه M15.","محلي"),
+    "LiquiditySweep":("Liquidity Sweep","استرداد قمة أو قاع 20 شمعة مع إغلاق مؤكد.","محلي"),
+    "SupportResistance":("Support / Resistance","ارتداد من مستوى متكرر في نطاق عرضي.","محلي"),
     "ICT":("ICT · Liquidity","استرداد السيولة بعد تجاوز قاع أو قمة سابقة مع اتجاه الساعة.","محلي"),
     "SMC":("SMC · Structure","كسر نطاق 12 شمعة مع تأكيد اتجاه M15.","محلي"),
     "Wyckoff":("Wyckoff","اختراق كاذب لنطاق سابق مع استرداد وحجم مرتفع.","محلي"),
@@ -16,15 +27,15 @@ CATALOG={
     "Breakout":("Breakout Scalping","إغلاق خارج نطاق M1 قصير مع اتجاه M5.","محلي"),
     "Range":("Range Scalping","ارتداد طرف نطاق ضيق مع تأكيد شمعة مقفلة.","محلي"),
     "SmartScalp":("Smart AI Scalping","انتقاء فرصة سكالب محلية ثم تأكيد AI.","محلي + AI"),
-    "SmartAuto":("SMART AUTO TRADE","اختيار قاعدة حسب حالة السوق وتقييم النتائج ثم تأكيد AI.","محلي + AI"),
+    "SmartAuto":("AUTO + AI","اختيار قاعدة حسب حالة السوق وتقييم النتائج ثم تأكيد AI.","محلي + AI"),
     "PriceAction":("Price Action","ابتلاع سعري مع اتجاه M15.","محلي"),
     "AI_Autonomous":("AI Trade","قرار النموذج من بيانات الشموع المقفلة، مع حواجز التنفيذ المستقلة.","AI"),
     "Hybrid":("Hybrid AI","اتفاق قاعدتين محليتين على الأقل ثم موافقة AI على الاتجاه ذاته.","محلي + AI"),
 }
 AI_MODES=("AI_Autonomous","Hybrid","SmartScalp","SmartAuto")
-RULES=tuple(k for k in CATALOG if k not in AI_MODES)
+RULES=tuple(k for k in CATALOG if k not in AI_MODES+("LocalAuto",))
 SCALP_RULES=("Scalping","Micro","Momentum","Reversal","Breakout","Range")
-SCALP_MODES=SCALP_RULES+("SmartScalp","SmartAuto")
+SCALP_MODES=SCALP_RULES+("SmartScalp","SmartAuto","LocalAuto")
 def decision_frame(school):return "M1" if school in SCALP_MODES+("AI_Autonomous","Hybrid") else "M5"
 
 def requires_ai(school): return school in AI_MODES
@@ -56,9 +67,14 @@ def validate(data):
     if not atr(frames["M5"]): raise ValueError("لا يوجد قياس تذبذب صالح.")
     return frames
 
-def evaluate(school,data):
+def rsi(values,n=14):
+    changes=[b-a for a,b in zip(values,values[1:])][-n:]
+    gain=sum(max(0,x) for x in changes);loss=sum(max(0,-x) for x in changes)
+    return 100*gain/(gain+loss) if gain+loss else 50
+
+def evaluate(school,data,validated=None):
     if school not in RULES: return signal("WAIT","استراتيجية غير معروفة.",school,False)
-    try: frames=validate(data)
+    try: frames=validated if validated is not None else validate(data)
     except (ValueError,TypeError,KeyError,OverflowError) as exc: return signal("WAIT",str(exc),school,False)
     rows=frames[decision_frame(school)]
     a,b=rows[-2:]; prev=rows[-13:-1]
@@ -71,7 +87,61 @@ def evaluate(school,data):
     sweep_down=b["high"]>hi and b["close"]<hi and bearish
     t15,t60=trend(frames["M15"]),trend(frames["H1"])
     up=down=False; detail=""
-    if school=="ICT":
+    closes=[r["close"] for r in rows]
+    if school=="SessionBreakout":
+        # Fixed UTC opening ranges, not claims about local exchange/DST hours.
+        stamp=datetime.datetime.fromtimestamp(b["time"],datetime.timezone.utc)
+        minute=stamp.hour*60+stamp.minute
+        start=next((x for x in (420,780) if x+30<=minute<x+120),None)
+        if start is not None:
+            opening=[r for r in rows[:-1] if datetime.datetime.fromtimestamp(r["time"],datetime.timezone.utc).date()==stamp.date() and start<=((r["time"]%86400)//60)<start+30]
+            if len(opening)==6:
+                top=max(r["high"] for r in opening);bottom=min(r["low"] for r in opening)
+                up=a["close"]<=top<b["close"] and bullish and t15==1
+                down=a["close"]>=bottom>b["close"] and bearish and t15==-1
+        detail="اختراق نطاق افتتاح 07:00 أو 13:00 UTC بعد اكتمال 30 دقيقة"
+    elif school=="MultiTimeframe":
+        up=trend(rows)==t15==t60==1 and bullish and b["close"]>a["high"]
+        down=trend(rows)==t15==t60==-1 and bearish and b["close"]<a["low"]
+        detail="اتجاه ثلاثة أطر مع تأكيد إغلاق"
+    elif school=="TrendFollowing":
+        up=t15==t60==1 and bullish and abs(body)>.55*span and b["close"]>hi
+        down=t15==t60==-1 and bearish and abs(body)>.55*span and b["close"]<lo
+        detail="استمرار اتجاه أعلى مع كسر نطاق"
+    elif school=="EMAPullback":
+        mid=ema(closes[:-1],21)
+        up=t15==1 and trend(rows)==1 and b["low"]<=mid<b["close"] and bullish and b["close"]>a["close"]
+        down=t15==-1 and trend(rows)==-1 and b["high"]>=mid>b["close"] and bearish and b["close"]<a["close"]
+        detail="تصحيح إلى EMA21 ثم استرداده"
+    elif school=="BollingerBands":
+        mid=mean(closes[-21:-1]);dev=2*pstdev(closes[-21:-1])
+        flat=regime(data)=="range" and dev>0
+        up=flat and b["low"]<mid-dev<b["close"] and bullish
+        down=flat and b["high"]>mid+dev>b["close"] and bearish
+        detail="عودة داخل Bollinger 20/2"
+    elif school=="RSIDivergence":
+        if len(rows)>=32:
+            first=min(range(len(rows)-18,len(rows)-5),key=lambda i:rows[i]["low"])
+            highfirst=max(range(len(rows)-18,len(rows)-5),key=lambda i:rows[i]["high"])
+            up=a["low"]<rows[first]["low"] and rsi(closes[:-1])>rsi(closes[:first+1])+3 and bullish and b["close"]>a["high"]
+            down=a["high"]>rows[highfirst]["high"] and rsi(closes[:-1])<rsi(closes[:highfirst+1])-3 and bearish and b["close"]<a["low"]
+        detail="اختلاف RSI مع تأكيد الشمعة التالية"
+    elif school=="MACDMomentum":
+        mac=[ema(closes[:i],12)-ema(closes[:i],26) for i in range(2,len(closes)+1)]
+        prevmac=mac[-2]-ema(mac[:-1],9);nowmac=mac[-1]-ema(mac,9)
+        up=prevmac<=0<nowmac and t15==1;down=prevmac>=0>nowmac and t15==-1
+        detail="تقاطع MACD 12/26/9 مع اتجاه M15"
+    elif school=="LiquiditySweep":
+        band=rows[-21:-1];low=min(x["low"] for x in band);high=max(x["high"] for x in band)
+        up=b["low"]<low<b["close"] and body>0 and b["close"]>b["low"]+.65*span
+        down=b["high"]>high>b["close"] and body<0 and b["close"]<b["high"]-.65*span
+        detail="استرداد سيولة نطاق 20 شمعة"
+    elif school=="SupportResistance":
+        tol=(atr(rows) or 0)*.25;flat=regime(data)=="range"
+        up=flat and sum(x["low"]<=lo+tol for x in prev)>=2 and b["low"]<=lo+tol and bullish and b["close"]>lo+tol
+        down=flat and sum(x["high"]>=hi-tol for x in prev)>=2 and b["high"]>=hi-tol and bearish and b["close"]<hi-tol
+        detail="ارتداد من مستوى تكرر اختباره"
+    elif school=="ICT":
         up=sweep_up and t60==1; down=sweep_down and t60==-1
         detail="استرداد مستوى سيولة مع اتجاه H1"
     elif school=="SMC":
@@ -155,11 +225,52 @@ def local_candidate(market,school,scores=None):
     candidates.sort(key=lambda x:ranking.get(x["school"],0),reverse=True)
     return candidates[0],state
 
+FAMILIES={
+    "breakout":{"SMC","Scalping","Breakout","TrendFollowing","SessionBreakout","MultiTimeframe"},
+    "liquidity":{"ICT","Wyckoff","Reversal","LiquiditySweep"},
+    "momentum":{"Momentum","VSA","Micro","MACDMomentum","RSIDivergence"},
+    "mean_reversion":{"Range","BollingerBands","SupportResistance"},
+    "pullback":{"Classic","EMAPullback","PriceAction"},
+}
+def family(school):
+    return next((k for k,v in FAMILIES.items() if school in v),school)
+
+def local_auto(market,scores=None):
+    frames=validate(market);state=regime(market)
+    if state=="volatile":return signal("WAIT","تذبذب مرتفع؛ انتظار استقرار السوق.","LocalAuto",source="local",regime=state,quality=0)
+    # All local rules considered; only regime-appropriate families may enter.
+    eligible=[k for k in RULES if family(k) not in ({"mean_reversion"} if state=="trend" else {"breakout","pullback"}) or k=="SessionBreakout"]
+    hits=[evaluate(k,market,frames) for k in eligible]
+    hits=[r for r in hits if r["ok"] and r["action"] in ("BUY","SELL")]
+    directions={r["action"] for r in hits};families={family(r["school"]) for r in hits}
+    quality=min(100,30*len(families))
+    if len(directions)!=1 or len(families)<2:
+        return signal("WAIT","السوق "+state+" • "+str(len(hits))+" إشارات / "+str(len(families))+" عائلات؛ لا توافق كافٍ.","LocalAuto",source="local",regime=state,quality=quality,checked=len(eligible))
+    candidate=max(hits,key=lambda r:(scores or {}).get(r["school"],0))
+    return signal(candidate["action"],"توافق "+", ".join(r["school"] for r in hits),"LocalAuto",source="local",candidate=candidate["school"],regime=state,quality=quality,checked=len(eligible))
+
+def strict_filter(result,market,config):
+    if not result.get("ok") or result["action"]=="WAIT" or not config.get("strict_mode",False):return result
+    frames=validate(market);state=regime(market);direction=1 if result["action"]=="BUY" else -1
+    spread=market.get("ask",0)-market.get("bid",0);vol=atr(frames["M1"])
+    if state=="volatile":reason="حماية الدقة: تذبذب غير اعتيادي"
+    elif not vol or spread<0 or spread>vol*.25:reason="حماية الدقة: السبريد مرتفع نسبةً إلى ATR M1"
+    elif state=="trend" and trend(frames["M15"])!=direction:reason="حماية الدقة: اتجاه M15 معاكس"
+    else:return {**result,"regime":state}
+    return {**result,"action":"WAIT","reason":reason,"regime":state}
+
 class StrategyEngine:
     def __init__(self,ai): self.ai=ai
     def decide(self,market,c,scores=None):
+        result=self._decide(market,c,scores)
+        try:return strict_filter(result,market,c)
+        except (ValueError,TypeError,KeyError,OverflowError) as exc:return signal("WAIT",str(exc),c.get("school","ICT"),False)
+    def _decide(self,market,c,scores=None):
         school=c.get("school","ICT")
         if school in RULES: return evaluate(school,market)
+        if school=="LocalAuto":
+            try:return local_auto(market,scores)
+            except (ValueError,TypeError,KeyError,OverflowError) as exc:return signal("WAIT",str(exc),school,False)
         try: validate(market)
         except (ValueError,TypeError,KeyError,OverflowError) as exc: return signal("WAIT",str(exc),school,False,source="validation")
         if school=="AI_Autonomous":

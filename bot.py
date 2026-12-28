@@ -200,13 +200,13 @@ class Telegram:
     def strategies(self,notice=""):
         selected=self.settings.snapshot()["school"]
         title,desc,mode=CATALOG.get(selected,CATALOG["ICT"])
-        return self.render(f"⚙️ الاستراتيجيات\n\nالمحدد: {title}\n{desc}\nالمحرك: {mode}\n\nأي تغيير يوقف التداول حتى تأكيد التشغيل من جديد."+("\n\n"+notice if notice else ""),self.strategy_keys())
+        return self.render(f"⚙️ الاستراتيجيات\n\nالمحدد: {title}\n{desc}\nالمحرك: {mode}\n\nاختيار الاستراتيجية يغيّر قواعد الدخول؛ لا يغيّر حالة التشغيل."+("\n\n"+notice if notice else ""),self.strategy_keys())
     def gold(self,notice=""):
         c=self.settings.snapshot();enabled,s=self.controller.status()
         title,desc,mode=CATALOG.get(c["school"],CATALOG["ICT"])
         text=f"👑 التداول الآلي | XAUUSDm\n\nالاستراتيجية: {title}\nالمحرك: {mode}\nالتداول: {self.controller.mode()+' نشط' if enabled else 'متوقف'}\n\nآخر قرار: {s['action']}\n{self._safe(s['reason'],1200)}"
         if requires_ai(c["school"]): text+="\nالنموذج: "+c["model"]
-        text+="\n"+self.controller.state_reason+"\nمراقبة الخروج: "+self.controller.monitor_status
+        text+="\n"+self.controller.state_reason+"\nمراقبة الخروج: "+self.controller.monitor_status+"\nعدد الفحوص: "+str(self.controller.scan_count)+" | قرارات الشموع: "+str(self.controller.decision_count)
         if notice: text+="\n\n"+notice
         return self.render(text,self.gold_keys())
     def ai_keys(self):

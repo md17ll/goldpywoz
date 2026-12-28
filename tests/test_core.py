@@ -31,7 +31,7 @@ class FakeMT5:
     def positions_get(self,**kw): return self.pos
     def orders_get(self,**kw): return []
     def history_deals_get(self,*a): return self.deals
-    def order_calc_profit(self,typ,symbol,volume,price,sl):return -abs(price-sl)*100*volume
+    def order_calc_profit(self,typ,symbol,volume,price,sl):return (sl-price)*(1 if typ==self.ORDER_TYPE_BUY else -1)*100*volume
     def order_check(self,req):return N(retcode=0)
     def order_send(self,req):
         self.calls+=1

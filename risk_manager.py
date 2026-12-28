@@ -9,6 +9,10 @@ def positive(value):
 def risk_config_valid(c):
     required=("risk_budget","max_daily_loss","max_lot","max_spread")
     if not all(type(c.get(k)) in (int,float) and positive(c[k]) for k in required): return False
+    for key,default,maximum in (("min_reward_risk",1.,10.),("risk_equity_pct",0.,100.)):
+        v=c.get(key,default)
+        if type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=maximum:return False
+    if c.get("strict_mode",False) and c.get("min_reward_risk",1.)<=0:return False
     target=c.get("daily_profit_limit",0)
     interval=c.get("interval",60)
     count=c.get("max_daily_trades",0); cooldown=c.get("cooldown_seconds",60)
@@ -50,3 +54,25 @@ def trade_levels(action, price, distance, min_distance, digits):
     tp=round(price+direction*2*distance,digits)
     if min(sl,tp)<=0 or (price-sl)*direction<=0 or (tp-price)*direction<=0: return None
     return sl,tp
+
+
+def strict_volume(config,budget,loss_per_lot,reward_per_lot,minimum,maximum,step,cap,equity=None,fee=None,desired=0):
+    """Estimate at broker stop/target, not a guarantee of fills. Never round up."""
+    if not all(positive(x) for x in (loss_per_lot,reward_per_lot,budget)):return None
+    reserve=config.get("exit_fee_buffer_usd",0) if fee is None else fee
+    ratio=config.get("min_reward_risk",1.)
+    percent=config.get("risk_equity_pct",0)
+    if percent:
+        if not positive(equity):return None
+        budget=min(budget,equity*percent/100)
+    fast=config.get("scalp_profit_usd",0)
+    if fast>0:budget=min(budget,fast/ratio)
+    lot=calculate_volume(budget-reserve,loss_per_lot,minimum,maximum,step,cap)
+    if lot is None:return None
+    if desired:
+        if not positive(desired) or desired>lot+1e-10 or desired<minimum or abs(floor_volume(desired,step)-desired)>1e-9:return None
+        lot=desired
+    risk=loss_per_lot*lot+reserve;reward=reward_per_lot*lot-reserve
+    if fast>0:reward=min(reward,fast)
+    if not positive(reward) or reward+1e-8<ratio*risk:return None
+    return lot,risk,reward

@@ -1,7 +1,7 @@
 """Non-broker simulation. Historical bar replay uses only candles closed at decision time."""
 import bisect,math,time,datetime
-from risk_manager import atr,calculate_volume,trade_levels,risk_config_valid
-from strategies import RULES,evaluate,local_candidate,SCALP_MODES,decision_frame
+from risk_manager import atr,calculate_volume,trade_levels,risk_config_valid,strict_volume
+from strategies import RULES,evaluate,local_candidate,SCALP_MODES,decision_frame,local_auto,strict_filter
 
 DURATIONS={"M1":60,"M5":300,"M15":900,"H1":3600}
 def model_order(action,market,c,contract,school):
@@ -14,17 +14,22 @@ def model_order(action,market,c,contract,school):
     # XAUUSDm USD-account contract-size approximation; simulation only.
     lot=calculate_volume(c["risk_budget"],abs(price-sl)*contract["size"],contract["min"],contract["max"],contract["step"],c["max_lot"])
     if lot is None:return None
+    if c.get("strict_mode",False):
+        plan=strict_volume({**c,"risk_equity_pct":0},c["risk_budget"],abs(price-sl)*contract["size"],abs(tp-price)*contract["size"],contract["min"],contract["max"],contract["step"],c["max_lot"],fee=c.get("paper_fee_usd",0)+c.get("exit_fee_buffer_usd",0))
+        if plan is None:return None
+        lot=plan[0]
     return {"side":action,"price":price,"sl":sl,"tp":tp,"volume":lot,"school":school,"time":market["quote_time"],"contract":contract["size"],"fee":c.get("paper_fee_usd",0)}
 def net_at(p,price):
     return (price-p["price"])*(1 if p["side"]=="BUY" else -1)*p["volume"]*p["contract"]-p["fee"]
 def local_signal(market,school):
+    if school=="LocalAuto":return local_auto(market)
     if school in RULES:return evaluate(school,market)
     if school in ("SmartAuto","SmartScalp"):
         s,_=local_candidate(market,school);return s or {"action":"WAIT","ok":True}
     return {"action":"WAIT","ok":False}
 def backtest(frames,config,contract,school,spread,slippage=0):
     """Conservative bar replay: enter at following M1 open; stop wins ambiguous bars."""
-    if school not in RULES+("SmartAuto","SmartScalp") or school=="Micro":raise ValueError("اختر قاعدة محلية غير Tick؛ اختبار AI والتكتات غير متاح في محاكي الشموع.")
+    if school not in RULES+("SmartAuto","SmartScalp","LocalAuto") or school=="Micro":raise ValueError("اختر قاعدة محلية غير Tick؛ اختبار AI والتكتات غير متاح في محاكي الشموع.")
     if not risk_config_valid(config):raise ValueError("اضبط حدود المخاطر أولاً.")
     if not math.isfinite(spread) or spread<0 or not math.isfinite(slippage) or slippage<0:raise ValueError("تكلفة المحاكاة غير صالحة.")
     base=frames["M1"];cut=int(len(base)*.7);times={k:[r["time"] for r in v] for k,v in frames.items()}
@@ -57,7 +62,7 @@ def backtest(frames,config,contract,school,spread,slippage=0):
             last_signal_bar=bar
             # At row open, the previous candle is the latest available.
             m={"candles":closed,"bid":row["open"]-slippage,"ask":row["open"]+sp+slippage,"quote_time":t}
-            s=local_signal(m,school)
+            s=strict_filter(local_signal(m,school),m,config)
             if s.get("ok") and s["action"] in ("BUY","SELL"):
                 p=model_order(s["action"],m,config,contract,school)
                 if p:
@@ -69,7 +74,7 @@ def backtest(frames,config,contract,school,spread,slippage=0):
             last=base[end-1];price=last["close"] if p["side"]=="BUY" else last["close"]+spread
             net=net_at(p,price);closes.append(net);balance+=net;peak=max(peak,balance);drawdown=max(drawdown,peak-balance)
         return {"trades":len(closes),"wins":sum(x>0 for x in closes),"net":balance,"drawdown":drawdown}
-    return {"school":school,"train":segment(0,cut),"forward":segment(cut,len(base)),"bars":len(base),"method":"M1 OHLC: SL/TP, time, daily net/count, cooldown, spread; no AI/tick replay/news/trailing; estimated costs"}
+    return {"school":school,"train":segment(0,cut),"forward":segment(cut,len(base)),"bars":len(base),"method":"M1 OHLC: SL/TP, time, daily net/count, cooldown, spread; no AI/tick replay/news/trailing/equity cap; estimated costs"}
 class Paper:
     def __init__(self,journal):
         self.journal=journal;self.active=False;self.position=None;self.last_bar=None;self.reason="متوقف";self.config={};self.contract={};self.day=None;self.daily_net=0;self.entries=0;self.last_entry=0;self.account="legacy"
@@ -91,7 +96,7 @@ class Paper:
         if school in ("AI_Autonomous","Hybrid"):self.reason="اختر قاعدة محلية أو SmartAuto (محلي فقط في المحاكاة).";return
         from market_guard import entry_guard
         if entry_guard(self.config):return
-        s=local_signal(market,school);self.reason=s.get("reason","WAIT")
+        s=strict_filter(local_signal(market,school),market,self.config);self.reason=s.get("reason","WAIT")
         if s.get("ok") and s["action"] in ("BUY","SELL"):
             self.position=model_order(s["action"],market,self.config,self.contract,school)
             if self.position:self.entries+=1;self.last_entry=market["quote_time"]

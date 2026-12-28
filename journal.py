@@ -33,9 +33,9 @@ class Journal:
         with self.lock:
             row=self.db.execute("SELECT school,details,entry_time FROM trade_memory WHERE account=? AND position=?",(str(account),int(position))).fetchone()
         return {"school":row[0],"details":json.loads(row[1]),"entry_time":row[2]} if row else None
-    def record_outcome(self,account,position,net):
+    def record_outcome(self,account,position,net,exit_time=None):
         with self.lock,self.db:
-            self.db.execute("UPDATE trade_memory SET outcome=?,exit_time=? WHERE account=? AND position=? AND outcome IS NULL",(float(net),int(time.time()),str(account),int(position)))
+            self.db.execute("UPDATE trade_memory SET outcome=?,exit_time=? WHERE account=? AND position=? AND outcome IS NULL",(float(net),int(exit_time or time.time()),str(account),int(position)))
     def pending_memory(self,account):
         with self.lock:return [row[0] for row in self.db.execute("SELECT position FROM trade_memory WHERE account=? AND outcome IS NULL ORDER BY entry_time DESC LIMIT 100",(str(account),))]
     def learning_stats(self,account=None):
@@ -44,6 +44,20 @@ class Journal:
             args=()
             if account is not None:query+=" AND account=?";args=(str(account),)
             return [{"school":k,"count":n,"wins":w,"net":net,"average":avg} for k,n,w,net,avg in self.db.execute(query+" GROUP BY school",args)]
+    def results(self,account):
+        with self.lock:
+            return [{"school":k,"net":v,"time":t,"source":json.loads(details).get("source","unknown")} for k,v,t,details in self.db.execute("SELECT school,outcome,exit_time,details FROM trade_memory WHERE account=? AND outcome IS NOT NULL ORDER BY exit_time,position",(str(account),))]
+    def entry_labels(self,account,positions):
+        with self.lock:
+            result={}
+            # Batch queries keep long broker history from blocking the UI/DB.
+            ids=list(set(positions))
+            for i in range(0,len(ids),500):
+                part=ids[i:i+500]
+                query="SELECT position,school,details FROM trade_memory WHERE account=? AND position IN ("+",".join("?" for _ in part)+")"
+                for pid,school,details in self.db.execute(query,(str(account),*part)):
+                    result[pid]=(school,json.loads(details).get("direction","—"))
+            return result
     def scores(self,account):
         return {r["school"]:r["average"] for r in self.learning_stats(account) if r["count"]>=20}
     def reserve_close(self,account,position):

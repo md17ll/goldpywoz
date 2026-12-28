@@ -7,6 +7,7 @@ ROOT = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "GoldAIBridge"
 ROOT.mkdir(parents=True, exist_ok=True)
 DEFAULTS = {"owner_id": "", "telegram_token": "", "openrouter_key": "",
             "model": "openrouter/auto", "school": "ICT", "terminal_path": "",
+            "strict_mode": True, "min_reward_risk": 1.0, "risk_equity_pct": 0.0,
             "risk_budget": 0.0, "max_daily_loss": 0.0, "daily_profit_limit": 0.0,
             "max_daily_trades": 0, "cooldown_seconds": 60,
             "max_loss_streak": 0, "max_drawdown_usd": 0.0, "max_deviation_points": 10,

@@ -1,4 +1,4 @@
-# Gold AI Bridge 3.0.0 · Windows x64
+# Gold AI Bridge 3.1.0 · Windows x64
 
 This build can execute real XAUUSDm orders. Verify the MT5 account and server before authorizing. The same dashboard follows the account connected in MT5, one at a time. A new live profile has no risk budget. Enable locally by typing the account number and separately starting or confirming an order. Live permission is session-only. Telegram cannot enable live execution. A manual stop stops entries only. Locking live disables local exit management as well. Monitor existing positions in MT5.
 
@@ -98,3 +98,11 @@ python -m unittest discover -s tests -v
 - No network, MT5 or SQLite operations on the GUI event loop. Main dashboard fits 1366×768; larger windows scale.
 - Atomic settings changes invalidate old decisions without automatically enabling entry; safety locks and daily limits remain enforced. Transient or incomplete AI responses skip orders with backoff.
 - Existing app ID and data directory are unchanged. The installer upgrades in place.
+
+
+## 3.1.0
+- LocalAuto: no OpenRouter use; local, regime-aware rule selection with conflicting directions rejected and at least two evidence families. Added opening ranges at fixed 07:00/13:00 UTC and eight additional deterministic strategies. Agreement score is not a probability.
+- Strict entry (default on for new/migrated settings): relative spread, unusual volatility, higher-frame direction, estimated broker stop/target reward/risk with adverse deviation and configured fixed cost reserve, optional equity percentage cap. Fast close target caps estimated achievable reward. The minimum lot is rejected if the budget or ratio would be violated. Default minimum estimated reward/risk 1; optional equity cap defaults to off. No promise of profit, SL fill, or model accuracy.
+- Daily limits, waiting for data, spread, cooldown, transient AI errors keep the engine armed; uncertain orders, changed account, explicit stop/emergency and unknown execution failures still disarm. Reconnecting does not unlock a different real account.
+- Full broker exit-deal history by UTC period, direction/result/ticket/strategy filters; displayed up to 2000 matching deals, incomplete labels identified. Analytics reflect locally reconciled full positions, with source known on new entries and older entries filtered as unknown. Log filters cover last 1000 events. No automatic adjustment of risk from wins/losses.
+- Documentation/help controls per risk field, AI red labels, local green, compact chart selector. Simulation is approximate and does not model all live safeguards or execution constraints; not a profitability test.

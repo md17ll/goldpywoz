@@ -84,11 +84,11 @@ class UpdateTests(unittest.TestCase):
     def test_empty_403(self):
         e=urllib.error.HTTPError("https://openrouter.ai",403,"Forbidden",{},io.BytesIO(b""))
         self.assertIn("رد فارغ",diagnostic_error(e)["reason"])
-    def test_auto_pauses_on_ai_failure(self):
+    def test_auto_waits_on_ai_failure(self):
         self.ctl.set_enabled(True)
         with patch.object(self.ai,"analyze",return_value={"action":"WAIT","reason":"HTTP 403","ok":False}) as req:
             self.ctl.analyze(automatic=True);self.ctl.analyze(automatic=True)
-        self.assertFalse(self.ctl.status()[0]);self.assertEqual(req.call_count,1);self.assertEqual(self.api.calls,0)
+        self.assertTrue(self.ctl.status()[0]);self.assertEqual(req.call_count,1);self.assertEqual(self.api.calls,0)
     def test_auto_skips_positions(self):
         self.ctl.set_enabled(True);self.api.pos=[N()]
         with patch.object(self.ai,"analyze") as req:

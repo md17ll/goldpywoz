@@ -1,7 +1,7 @@
 """Windows-only official MetaTrader 5 adapter: no fabricated status, quotes, or P&L."""
 import threading, time, math, datetime
 from market_guard import entry_guard
-from risk_manager import calculate_volume, trade_levels, atr, risk_config_valid, positive
+from risk_manager import calculate_volume, trade_levels, atr, risk_config_valid, positive, strict_volume
 
 SYMBOL="XAUUSDm"
 MAGIC=28122601
@@ -194,13 +194,25 @@ class GoldMT5Connector:
             now=datetime.datetime.now(datetime.timezone.utc)
             deals=api.history_deals_get(now-datetime.timedelta(days=7),now)
             if deals is None: raise BridgeError("Deal history unavailable.")
-            exits=[]
-            for d in deals:
-                if d.symbol!=SYMBOL or d.magic!=MAGIC or d.entry not in (api.DEAL_ENTRY_OUT,api.DEAL_ENTRY_INOUT,api.DEAL_ENTRY_OUT_BY): continue
-                exits.append({"ticket":int(getattr(d,"ticket",0)),"time":int(getattr(d,"time",0)),
-                              "volume":float(getattr(d,"volume",0)),"price":float(getattr(d,"price",0)),
-                              "profit":float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0))})
-            return {"positions":current,"exits":sorted(exits,key=lambda x:x["time"],reverse=True)[:100],"daily":self.daily_pnl()}
+            exits=self._exit_rows(deals)
+            return {"positions":current,"exits":exits[:100],"daily":self.daily_pnl()}
+    def _exit_rows(self,deals):
+        api=self.api;exits=[]
+        for d in deals:
+            if d.symbol!=SYMBOL or d.magic!=MAGIC or d.entry not in (api.DEAL_ENTRY_OUT,api.DEAL_ENTRY_INOUT,api.DEAL_ENTRY_OUT_BY):continue
+            dtype=getattr(d,"type",None)
+            side="—"
+            if d.entry==api.DEAL_ENTRY_OUT:
+                if dtype==getattr(api,"DEAL_TYPE_BUY",0):side="SELL"
+                elif dtype==getattr(api,"DEAL_TYPE_SELL",1):side="BUY"
+            exits.append({"ticket":int(getattr(d,"ticket",0)),"position":int(getattr(d,"position_id",0)),"side":side,"time":int(getattr(d,"time",0)),"volume":float(getattr(d,"volume",0)),"price":float(getattr(d,"price",0)),"profit":float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0))})
+        return sorted(exits,key=lambda x:(x["time"],x["ticket"]),reverse=True)
+    def history(self,start,end):
+        with self.lock:
+            self._account()
+            deals=self.api.history_deals_get(start,end)
+            if deals is None:raise BridgeError("تعذر الحصول على سجل الوسيط للفترة المحددة.")
+            return self._exit_rows(deals)
     def chart(self,frame="M5",count=48):
         with self.lock:
             self._account()
@@ -272,6 +284,20 @@ class GoldMT5Connector:
                 from risk_manager import floor_volume
                 if not positive(desired) or desired>volume+1e-10 or desired<info.volume_min or abs(floor_volume(desired,info.volume_step)-desired)>1e-9:raise BridgeError("Requested lot exceeds risk or broker volume step.")
                 volume=float(desired)
+            estimates={}
+            if config.get("strict_mode",False):
+                # Estimate adverse deviation at both entry and exit, plus user cost reserve.
+                direction=1 if action=="BUY" else -1
+                deviation=config.get("max_deviation_points",10)*info.point
+                worst_entry=price+direction*deviation
+                worst_stop=sl-direction*deviation
+                worst_target=tp-direction*deviation
+                adverse=api.order_calc_profit(order_type,SYMBOL,1.0,worst_entry,worst_stop)
+                reward=api.order_calc_profit(order_type,SYMBOL,1.0,worst_entry,worst_target)
+                if adverse is None or reward is None or not math.isfinite(adverse) or not math.isfinite(reward) or adverse>=0 or reward<=0:raise BridgeError("تعذر حساب تقدير المخاطرة والعائد.")
+                plan=strict_volume(config,budget,abs(adverse),reward,info.volume_min,info.volume_max,info.volume_step,config["max_lot"],getattr(a,"equity",None),desired=desired)
+                if plan is None:raise BridgeError("حماية الدقة: حجم العقد الأدنى أو الهدف لا يحقق حد المخاطرة/العائد بعد احتياط التكلفة.")
+                volume,risk,reward=plan;estimates={"risk_estimate":risk,"reward_estimate":reward}
             fill=api.ORDER_FILLING_FOK if info.filling_mode & 1 else api.ORDER_FILLING_IOC if info.filling_mode & 2 else api.ORDER_FILLING_RETURN
             req={"action":api.TRADE_ACTION_DEAL,"symbol":SYMBOL,"volume":volume,"type":order_type,
                  "price":price,"sl":sl,"tp":tp,"deviation":int(config.get("max_deviation_points",10)),"magic":MAGIC,"comment":"GoldAI order",
@@ -302,7 +328,7 @@ class GoldMT5Connector:
                     own=[p for p in (api.positions_get(symbol=SYMBOL) or []) if p.magic==MAGIC]
                     if len(own)==1:position_id=int(getattr(own[0],"identifier",own[0].ticket))
                 except Exception:pass
-            return {"order":int(result.order),"deal":int(result.deal),"volume":float(result.volume),"price":float(result.price),"sl":sl,"tp":tp,"position":position_id,"account":self.account_key(),"requested_price":price,"latency_ms":latency_ms,"point":float(info.point),"slippage":abs(float(result.price)-price)}
+            return {**estimates,"order":int(result.order),"deal":int(result.deal),"volume":float(result.volume),"price":float(result.price),"sl":sl,"tp":tp,"position":position_id,"account":self.account_key(),"requested_price":price,"latency_ms":latency_ms,"point":float(info.point),"slippage":abs(float(result.price)-price)}
     def _demo_account(self):
         a,t=self._account()
         if not self.eligible(a) or a.currency!="USD":raise BridgeError("الحساب غير مفعل للتنفيذ")
@@ -351,14 +377,16 @@ class GoldMT5Connector:
             self._account();deals=self.api.history_deals_get(position=int(position))
             if deals is None or not len(deals):return None
             return sum(float(d.commission)+float(getattr(d,"fee",0)) for d in deals)
-    def position_outcome(self,position):
+    def position_outcome(self,position,with_time=False):
         with self.lock:
             self._account()
             pos=self.api.positions_get(symbol=SYMBOL)
             if pos is None or any(int(getattr(p,"identifier",p.ticket))==int(position) for p in pos):return None
             deals=self.api.history_deals_get(position=int(position))
             if deals is None or not any(d.entry in (self.api.DEAL_ENTRY_OUT,self.api.DEAL_ENTRY_INOUT,self.api.DEAL_ENTRY_OUT_BY) for d in deals):return None
-            return sum(float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0)) for d in deals)
+            net=sum(float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0)) for d in deals)
+            end=max((int(getattr(d,"time",0)) for d in deals if d.entry in (self.api.DEAL_ENTRY_OUT,self.api.DEAL_ENTRY_INOUT,self.api.DEAL_ENTRY_OUT_BY)),default=0)
+            return (net,end or int(time.time())) if with_time else net
     def _own_position(self,ticket):
         a,t=self._demo_account()
         rows=self.api.positions_get(symbol=SYMBOL)
