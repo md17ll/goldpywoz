@@ -1,0 +1,29 @@
+name: Gold AI Bridge Windows
+on:
+  push:
+    branches:
+      - gold-ai-bridge-v1
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Install build dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Build Windows executable
+        run: python -m PyInstaller --noconfirm --clean --windowed --onefile --name Gold-AI-Bridge --collect-all MetaTrader5 desktop.py
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gold-AI-Bridge-Windows-x64
+          path: dist/Gold-AI-Bridge.exe
+          if-no-files-found: error

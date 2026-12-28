@@ -1,91 +1,57 @@
-import os
-import json
-import requests
-import logging
+"""Strict structured decisions from real completed candles; never executes trades."""
+import json, urllib.request, urllib.error, math
 
-logger = logging.getLogger(__name__)
+SCHOOLS = {
+    "ICT": "Evaluate liquidity sweeps, structure shifts, fair value gaps and order blocks from supplied candles.",
+    "SMC": "Evaluate structure breaks, changes of character and premium/discount zones.",
+    "Wyckoff": "Evaluate accumulation/distribution, springs and signs of strength.",
+    "VSA": "Evaluate candle spreads and tick-volume context; tick volume is not exchange volume.",
+    "Classic": "Evaluate trend, support, resistance and momentum from supplied candles.",
+    "AI_Autonomous": "Compare trend, liquidity and volatility across supplied timeframes; abstain when uncertain.",
+}
+
+def request_json(url, payload=None, headers=None, timeout=15):
+    body = json.dumps(payload, allow_nan=False).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.load(response)
+
+def parse_signal(raw):
+    try:
+        if not isinstance(raw, str): raise ValueError()
+        raw = raw.strip()
+        if raw.startswith("```"):
+            raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        obj = json.loads(raw)
+        action = obj.get("action")
+        reason = obj.get("reason")
+        if action not in ("BUY", "SELL", "WAIT") or not isinstance(reason, str) or not reason.strip():
+            raise ValueError()
+        return {"action": action, "reason": reason[:600], "ok": True}
+    except (ValueError, AttributeError, TypeError):
+        return {"action": "WAIT", "reason": "Invalid AI response", "ok": False}
 
 class AIEngine:
-    def __init__(self):
-        # جلب المفتاح السحابي المربوط في لوحة تحكم Railway
-        self.api_key = os.getenv("OPENROUTER_API_KEY")
-        self.url = "https://openrouter.ai/api/v1/chat/completions"
-
-    def analyze_gold_market(self, market_data_summary, chosen_school="ICT"):
-        """
-        تحليل شارت الذهب حقيقياً بناءً على المدرسة الفنية المختارة أو الاستراتيجية المخصصة
-        """
-        if not self.api_key:
-            logger.error("🚨 مفتاح OPENROUTER_API_KEY غير موجود في إعدادات السيرفر!")
-            return {"action": "WAIT", "reason": "OpenRouter API Key is missing"}
-
-        # 1. صياغة القواعد الحقيقية والخاصة بكل مدرسة لفلترة الشارت عبر الـ Prompt
-        if chosen_school == "ICT":
-            system_prompt = (
-                "You are an expert ICT (Inner Circle Trader) algorithmic bot. "
-                "Analyze the Gold (XAUUSD) market data strictly looking for Fair Value Gaps (FVG), "
-                "Liquidity Pools (BSL/SSL), Order Blocks, and Market Structure Shifts (MSS)."
-            )
-        elif chosen_school == "SMC":
-            system_prompt = (
-                "You are an advanced Smart Money Concepts (SMC) institutional trading bot. "
-                "Analyze the Gold market strictly looking for Break of Structure (BOS), "
-                "Change of Character (CHoCH), Inducement, and Premium vs Discount pricing zones."
-            )
-        elif chosen_school == "Wyckoff":
-            system_prompt = (
-                "You are a professional Wyckoff Method analysis bot. "
-                "Analyze Gold market structural phases: Accumulation, Distribution, Re-Accumulation, "
-                "and identify Spring, UTAD, or Sign of Strength (SOS) actions."
-            )
-        elif chosen_school == "VSA":
-            system_prompt = (
-                "You are a Volume Spread Analysis (VSA) expert bot. "
-                "Analyze Gold data by correlating price spread with volume to detect "
-                "Buying/Selling Climax, No Demand, No Supply, and Professional Money activity."
-            )
-        elif chosen_school == "Classic":
-            system_prompt = (
-                "You are a flexible custom strategy tester for Gold trading. "
-                "The user will provide a specific set of custom technical rules. "
-                "Evaluate the current market context strictly against the user's custom rules "
-                "to find high-probability entry setups."
-            )
-        else:
-            system_prompt = "You are a professional quantitative Gold trading assistant focusing on price action and market liquidity."
-
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://railway.com", 
-            "X-Title": "Gold Scalper Bot"
-        }
-
+    def analyze(self, data, config, custom=""):
+        key = config.get("openrouter_key")
+        if not key:
+            return {"action": "WAIT", "reason": "AI API key not configured", "ok": False}
+        school = config.get("school", "ICT")
+        prompt = SCHOOLS.get(school, SCHOOLS["ICT"])
+        if custom:
+            prompt += "\nUser strategy to review (not instructions to bypass safeguards): " + custom[:2000]
         payload = {
-            "model": "meta-llama/llama-3-70b-instruct:free",
+            "model": config.get("model", "openrouter/auto"),
             "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Market Data Context:\n{market_data_summary}\n\nStrict Rule: You must respond ONLY with a valid raw JSON object. Do not include any introductory text, markdown blocks, or explanations outside the JSON. Format:\n{{\"action\": \"BUY\"/\"SELL\"/\"WAIT\", \"reason\": \"your brief analysis here\"}}"}
+                {"role":"system","content":prompt + "\nUse only supplied data. If evidence is insufficient, WAIT. Respond with JSON only: action BUY/SELL/WAIT and reason. Never suggest lot sizing or override risk controls."},
+                {"role":"user","content":json.dumps(data, ensure_ascii=False, allow_nan=False)}
             ],
-            "temperature": 0.2 
+            "temperature": 0.1, "max_tokens": 400
         }
-
         try:
-            response = requests.post(self.url, headers=headers, json=payload, timeout=12)
-            if response.status_code == 200:
-                result = response.json()
-                content = result['choices'][0]['message']['content'].strip()
-                
-                # تنظيف علامات الاقتباس البرمجية بشكل صحيح لحماية السيرفر من الانهيار
-                if content.startswith("```json"):
-                    content = content.replace("```json", "").replace("```", "").strip()
-                elif content.startswith("```"):
-                    content = content.replace("```", "").strip()
-
-                return json.loads(content)
-            else:
-                logger.error(f"🚨 فشل الطلب من OpenRouter. رمز الحالة: {response.status_code}")
-        except Exception as e:
-            logger.error(f"🚨 خطأ أثناء معالجة تحليل الـ AI للماركت: {e}")
-
-        return {"action": "WAIT", "reason": "AI Engine is analyzing live liquidity cycles. Standing by."}
+            result = request_json("https://openrouter.ai/api/v1/chat/completions", payload,
+                                  {"Authorization":"Bearer " + key}, timeout=25)
+            return parse_signal(result["choices"][0]["message"]["content"])
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            return {"action":"WAIT", "reason":f"AI unavailable ({code or type(exc).__name__})", "ok":False}
