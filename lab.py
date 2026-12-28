@@ -72,10 +72,11 @@ def backtest(frames,config,contract,school,spread,slippage=0):
     return {"school":school,"train":segment(0,cut),"forward":segment(cut,len(base)),"bars":len(base),"method":"M1 OHLC: SL/TP, time, daily net/count, cooldown, spread; no AI/tick replay/news/trailing; estimated costs"}
 class Paper:
     def __init__(self,journal):
-        self.journal=journal;self.active=False;self.position=None;self.last_bar=None;self.reason="متوقف";self.config={};self.contract={};self.day=None;self.daily_net=0;self.entries=0;self.last_entry=0
-    def start(self,config,contract):
+        self.journal=journal;self.active=False;self.position=None;self.last_bar=None;self.reason="متوقف";self.config={};self.contract={};self.day=None;self.daily_net=0;self.entries=0;self.last_entry=0;self.account="legacy"
+    def start(self,config,contract,account="legacy"):
         if self.position:raise ValueError("أغلق المحاكاة السابقة أولاً.")
-        self.config=config.copy();self.contract=contract;self.active=True;self.last_bar=None;self.reason="بانتظار فرصة محلية"
+        if self.account!=account:self.day=None;self.daily_net=0;self.entries=0;self.last_entry=0
+        self.account=account;self.config=config.copy();self.contract=contract;self.active=True;self.last_bar=None;self.reason="بانتظار فرصة محلية"
     def stop(self):self.active=False;self.reason="متوقف؛ المحاكاة لا ترسل أوامر"
     def evaluate(self,market):
         if not self.active or self.position:return
@@ -101,7 +102,7 @@ class Paper:
         fast=c.get("scalp_profit_usd",0)>0 and net>=c["scalp_profit_usd"]
         timeout=c.get("max_hold_seconds",0)>0 and quote["time"]-p["time"]>=c["max_hold_seconds"]
         if force or hit or fast or timeout:
-            self.journal.add_paper({**p,"exit_price":price,"reason":"manual" if force else "exit"},net);self.position=None
+            self.journal.add_paper({**p,"exit_price":price,"reason":"manual" if force else "exit"},net,self.account);self.position=None
             day=quote["time"]//86400
             if self.day!=day:self.day=day;self.daily_net=0;self.entries=0
             self.daily_net+=net

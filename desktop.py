@@ -1,825 +1,902 @@
-"""Gold AI Bridge | Desktop dashboard. Python 3.11+ / Windows x64."""
-import os, sys, threading, queue, time, datetime, json, tkinter as tk
+"""GOLD AI 3 — native Qt trading terminal. All broker/HTTP/SQLite work is off the UI thread."""
+import sys, os, time, math, json, threading, queue, datetime, tempfile
 from pathlib import Path
-from tkinter import ttk, messagebox, filedialog, simpledialog
-from settings import Settings, ROOT
+try:
+    from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+except ImportError:  # Linux development smoke tests only; Windows packages Qt 6.
+    from PySide2 import QtCore as C, QtGui as G, QtWidgets as W
+from settings import Settings, ROOT, DEFAULTS, LOCAL
 from journal import Journal
-from ai_engine import AIEngine, SCHOOLS, request_json, safe_text
+from ai_engine import AIEngine, request_json, safe_text
 from strategies import CATALOG, requires_ai
 from mt5_connector import GoldMT5Connector, SYMBOL, BridgeError
 from controller import Controller
 from bot import Telegram
-from risk_manager import positive, risk_config_valid, atr
+from risk_manager import risk_config_valid, atr
 from lab import backtest
-from market_guard import read_calendar, entry_guard
-import math
-from diagnostics import system_report, report_text
-import webbrowser
+from market_guard import read_calendar
+from diagnostics import system_report, report_text, key_summary, model_summary
 
-VERSION="2.2.0"
-TR={'Overview': 'الرئيسية', 'Account': 'حساب التداول', 'Services': 'الخدمات والربط', 'Risk & strategy': 'المخاطر والاستراتيجية', 'Diagnostics': 'فحص حالة النظام', 'Activity': 'سجل النشاط', 'Balance': 'الرصيد', 'Equity': 'السيولة', 'Gold bid / ask': 'أسعار بيع / شراء الذهب', 'Open positions': 'الصفقات المفتوحة', 'System status': 'حالة النظام', 'AI engine': 'الذكاء الاصطناعي', 'Execution': 'التداول', 'Latest AI analysis': 'آخر تحليل ذكي', 'Analyze now': 'تحليل الآن', 'Start demo': 'تشغيل تجريبي', 'Stop': 'إيقاف', 'Emergency close': 'إغلاق طارئ', 'Connect to MetaTrader 5': 'ربط حساب MetaTrader 5', 'Trading login (optional for auto-detect)': 'رقم حساب التداول (اختياري للاكتشاف التلقائي)', 'Trading server (exact name in Exness)': 'اسم سيرفر Exness', 'Trading password (not saved or sent to Telegram)': 'كلمة مرور التداول (لا تحفظ خارج MT5)', 'MT5 executable path (optional)': 'مسار منصة MT5 (اختياري)', 'Browse terminal…': 'اختيار ملف المنصة', 'Auto-detect': 'اكتشاف تلقائي', 'Connect account': 'ربط الحساب', 'Disconnect': 'فصل الحساب', 'Secure service configuration': 'إعدادات الربط الآمنة', 'Telegram bot token': 'توكن بوت تيليغرام', 'Telegram owner numeric ID': 'معرّف تيليغرام الخاص بك', 'OpenRouter API key': 'مفتاح OpenRouter', 'OpenRouter model ID': 'اسم نموذج الذكاء الاصطناعي', 'Save encrypted settings': 'حفظ مشفّر', 'Start Telegram': 'تشغيل البوت', 'Stop Telegram': 'إيقاف البوت', 'Demo risk controls': 'إدارة مخاطر الحساب التجريبي', 'Strategy': 'الاستراتيجية', 'Risk per trade (USD)': 'المخاطرة لكل صفقة (دولار)', 'Daily loss limit (USD)': 'حد الخسارة اليومية (دولار)', 'Daily profit limit (0 = off)': 'حد الربح اليومي (0 = إلغاء)', 'Maximum lot': 'الحد الأقصى للوت', 'Maximum spread (price units)': 'أقصى سبريد (بوحدة السعر)', 'Analysis interval (seconds)': 'فترة التحليل (ثانية)', 'Save risk settings': 'حفظ إعدادات المخاطر', 'Full system diagnostics': 'فحص شامل للنظام', 'Run diagnostics': 'بدء الفحص', 'Reconnect MT5': 'إعادة ربط MT5', 'Local event journal': 'سجل الأحداث المحلي', 'Refresh': 'تحديث', 'DEMO EXECUTION ONLY': 'تنفيذ تجريبي فقط', 'Live accounts: read-only': 'الحساب الحقيقي: قراءة فقط'}
-BG="#0c1016"; PANEL="#151c25"; CARD="#1e2935"; GOLD="#e8c174"
-TEXT="#f4f4f0"; MUTED="#a6b0bd"; GREEN="#5ee1af"; RED="#ff939b"; BLUE="#a7c8ec"; EDGE="#293644"
-TR.update({"Strategies":"الاستراتيجيات","Positions":"إدارة الصفقات","Risk & strategy":"المخاطر والأمان","Overview":"مركز التداول","Start demo":"▶ تشغيل Demo","Stop":"■ إيقاف التداول","Emergency close":"إغلاق طارئ","Activity":"سجل التنفيذ","System status":"حالة الخدمات","Open positions":"مراكز الذهب المفتوحة"})
+VERSION="3.0.0"
+BG="#0b1018"; PANEL="#121b28"; CARD="#172333"; EDGE="#26374a"
+TEXT="#eaf0f6"; MUTED="#94a7ba"; GREEN="#36d6a0"; RED="#ff7385"; GOLD="#eac789"
+FRAMES=("M1","M5","M15","M30","H1","H4")
+PAGES={
+ "Overview":("لوحة التداول","واجهة الحساب ومتابعة السوق"),
+ "Strategies":("الاستراتيجيات","قواعد الدخول والذكاء الاصطناعي"),
+ "Positions":("الصفقات","المراكز المفتوحة وسجل الإغلاقات"),
+ "Analytics":("الأداء والمختبر","نتائج الحساب والمحاكاة"),
+ "Risk":("المخاطر والحماية","قيود الدخول وإدارة الخروج"),
+ "Account":("الحساب والربط","MetaTrader 5 والخدمات"),
+ "System":("النظام والتشخيص","سلامة المحرك وسجل القرارات"),
+}
+RISK=[("المخاطرة لكل صفقة · USD","risk_budget"),("حد الخسارة اليومية · USD","max_daily_loss"),
+ ("هدف الربح اليومي · USD","daily_profit_limit"),("أقصى حجم · Lot","max_lot"),
+ ("أقصى سبريد · وحدة سعر","max_spread"),("فترة الفحص · ثانية","interval"),
+ ("أقصى عدد دخول يومي","max_daily_trades"),("التهدئة بعد الدخول · ثانية","cooldown_seconds"),
+ ("حد خسائر متتالية","max_loss_streak"),("حد التراجع اليومي · USD","max_drawdown_usd"),
+ ("أقصى انحراف · نقطة","max_deviation_points"),("حد طلبات AI في اليوم","max_daily_ai_calls")]
+EXIT=[("هدف صافي الربح التقديري · USD","scalp_profit_usd"),("أقصى مدة للصفقة · ثانية","max_hold_seconds"),
+ ("احتياط تكلفة الإغلاق · USD","exit_fee_buffer_usd"),("التعادل عند ربح · USD","break_even_usd"),
+ ("بدء الوقف المتحرك عند ربح · USD","trailing_start_usd"),("مسافة الوقف المتحرك · سعر","trailing_distance")]
+SESSION=[("بدء الجلسة · UTC","session_start_utc"),("نهاية الجلسة · UTC","session_end_utc"),
+ ("الحظر قبل الخبر · دقيقة","news_before_min"),("الحظر بعد الخبر · دقيقة","news_after_min")]
+LAB=[("أيام الاختبار (1–14)","days"),("السبريد في المحاكاة · سعر","spread"),
+ ("الانزلاق لكل طرف · سعر","slippage"),("تكلفة الصفقة · USD","paper_fee_usd")]
+INTS={k for k,v in DEFAULTS.items() if type(v) is int}
+def workspace_config(config,mode):
+    if config.get("last_profile","").startswith(mode+"|") or not config.get("last_profile") and mode=="DEMO":return config
+    book=config.get("bookmarks",{}).get(mode,{})
+    identity=f"{mode}|{book.get('server','')}|{book.get('login','')}"
+    return {**config,**{k:DEFAULTS[k] for k in LOCAL},**config.get("profiles",{}).get(identity,{})}
 
-TR.update({"Exit":"إدارة الخروج","Lab":"مختبر وتعلّم","Calendar":"الأخبار والجلسات"})
-EXIT_LABELS=[("هدف صافي الربح التقديري USD (0 = إلغاء)","scalp_profit_usd"),("أقصى مدة للصفقة بالثواني","max_hold_seconds"),("احتياط تكلفة الإغلاق USD","exit_fee_buffer_usd"),("نقل الوقف للتعادل عند ربح USD","break_even_usd"),("بدء الوقف المتحرك عند ربح USD","trailing_start_usd"),("مسافة الوقف المتحرك بوحدة السعر","trailing_distance")]
-INT_FIELDS={"interval","max_daily_trades","cooldown_seconds","max_loss_streak","max_deviation_points","max_hold_seconds","session_start_utc","session_end_utc","news_before_min","news_after_min","max_daily_ai_calls"}
-TR.update({"Overview":"لوحة التداول","Strategies":"طرق الدخول","Lab":"اختبار الاستراتيجيات","Stats":"نتائج التداول","Positions":"الصفقات والسجل","Account":"حساباتي","Preferences":"التشغيل والتفضيلات","Activity":"سجل القرارات","Exit":"أهداف وإغلاق الصفقات","Calendar":"الأوقات والأخبار","Risk & strategy":"حدود المخاطر","Start demo":"تشغيل","Demo risk controls":"حدود الدخول · USD","Services":"تيليغرام والذكاء","Equity":"قيمة الحساب الحالية"})
-BG="#080f18";PANEL="#101e2c";CARD="#1c3143";EDGE="#263e50";GOLD="#f1c778";MUTED="#afc1d1"
-class App:
-    def __init__(self, root, testing=False):
-        self.root=root; self.settings=Settings(); self.journal=Journal(":memory:" if testing else None)
-        self.bridge=GoldMT5Connector(); self.ai=AIEngine()
-        self.controller=Controller(self.bridge,self.settings,self.journal,self.ai)
-        self.telegram=Telegram(self.settings,self.controller,self.journal)
-        self.controller.notify=self.telegram.notify
-        self.events=queue.Queue(); self.busy=False; self.closed=False; self.pending=False
-        self.chart_frame=self.settings.snapshot().get("chart_frame","M5"); self.chart_count=48; self.chart_offset=0; self.chart_signature=None; self.chart_at=0; self.portfolio_at=0; self.status_data={}; self.chart_data=[]; self.portfolio_data=None; self.last_update=0; self.page="Overview"; self.vars={}; self.strategy_buttons={}; self.testing=testing
-        self.root.title("GOLD AI | Trading Terminal — Exness"); self.root.geometry(f"{min(1330,self.root.winfo_screenwidth()-32)}x{min(810,self.root.winfo_screenheight()-90)}"); self.root.minsize(900,620)
-        self.root.configure(bg=BG); self.root.protocol("WM_DELETE_WINDOW",self.close)
-        self.style=ttk.Style(); self.style.theme_use("clam")
-        self.style.configure("TCombobox",fieldbackground=CARD,background=CARD,foreground=TEXT,arrowcolor=GOLD)
-        self.style.map("TCombobox",fieldbackground=[("readonly",CARD)],foreground=[("readonly",TEXT)])
-        self.style.configure("Treeview",background=PANEL,fieldbackground=PANEL,foreground=TEXT,rowheight=29,borderwidth=0,font=("Segoe UI",10))
-        self.style.configure("Treeview.Heading",background=CARD,foreground=GOLD,font=("Segoe UI",9,"bold"),relief="flat")
-        self.style.map("Treeview",background=[("selected","#344b54")])
-        self.style.configure("Vertical.TScrollbar",background=CARD,troughcolor=BG,arrowcolor=MUTED)
-        self.prefs=self.settings.snapshot();self.overlay_value=self.prefs["overlay"];self.chart_count=self.prefs["chart_count"];self.chart_offset=self.prefs["chart_offset"];self.cancel_restore=False
-        if self.prefs["window_size"] and not testing:
-            try:self.root.geometry(self.prefs["window_size"])
-            except tk.TclError:pass
-        self.shell();self.show(self.prefs["last_page"] if self.prefs["last_page"] in self.nav else "Overview")
-        if not testing:self.root.after(350,self.restore)
-        if not testing:
-            threading.Thread(target=self.controller.run,daemon=True).start()
-            threading.Thread(target=self.controller.run_monitor,daemon=True).start()
-            self.root.after(90,self.pump); self.root.after(1000,self.refresh)
-        if self.settings.warning: self.toast(self.settings.warning,RED)
-    def label(self,parent,text="",size=11,color=TEXT,bold=False,**kw):
-        return tk.Label(parent,text=TR.get(text,text),font=("Segoe UI",size,"bold" if bold else "normal"),fg=color,bg=parent.cget("bg"),**kw)
-    def button(self,parent,text,command,kind="normal"):
-        bg={"normal":CARD,"gold":GOLD,"danger":"#592e35","green":"#17503c"}.get(kind,CARD)
-        fg=BG if kind=="gold" else TEXT
-        b=tk.Button(parent,text=TR.get(text,text),command=command,relief="flat",bd=0,bg=bg,fg=fg,activebackground="#38404d",activeforeground=TEXT,font=("Segoe UI",10,"bold"),padx=14,pady=9,cursor="hand2")
-        return b
-    def shell(self):
-        self.side=tk.Frame(self.root,bg="#111923",width=210); self.side.pack(side="left",fill="y"); self.side.pack_propagate(False)
-        brand=tk.Frame(self.side,bg="#111923",padx=20,pady=14);brand.pack(fill="x")
-        mark=tk.Canvas(brand,width=38,height=38,bg="#111923",highlightthickness=0);mark.pack(side="left")
-        mark.create_polygon(19,1,37,19,19,37,1,19,fill="#28303a",outline=GOLD,width=2)
-        mark.create_polygon(19,8,30,19,19,30,8,19,fill=GOLD)
-        title=tk.Frame(brand,bg="#111923");title.pack(side="left",padx=9)
-        self.label(title,"GOLD AI",18,GOLD,True).pack(anchor="w")
-        self.label(title,"XAUUSDm • EXNESS",8,MUTED).pack(anchor="w")
-        tk.Frame(self.side,height=1,bg=EDGE).pack(fill="x",padx=15,pady=(0,12))
-        self.nav={}
-        for name,icon in (("Overview","▦"),("Strategies","◇"),("Positions","↕"),("Exit","↗"),("Stats","▥"),("Lab","◉"),("Calendar","◷"),("Risk & strategy","◈"),("Account","▣"),("Services","⌁"),("Diagnostics","✓"),("Activity","≡"),("Preferences","⚙")):
-            b=self.button(self.side,icon+"   "+TR[name],lambda p=name:self.show(p));b.configure(anchor="w",bg="#111923",padx=15)
-            b.configure(pady=3,anchor="e",font=("Segoe UI",10,"bold"));b.pack(fill="x",padx=10,pady=1);self.nav[name]=b
-        tk.Frame(self.side,bg="#111923").pack(fill="both",expand=True)
-        mode=tk.Frame(self.side,bg="#1b2931",padx=13,pady=12);mode.pack(fill="x",padx=13,pady=10)
-        self.mode_badge=self.label(mode,"●  MT5",10,MUTED,True);self.mode_badge.pack(anchor="w")
-        self.mode_detail=self.label(mode,"بانتظار الربط",9,MUTED);self.mode_detail.pack(anchor="w")
-        self.label(self.side,"GOLD AI  "+VERSION,9,MUTED).pack(anchor="w",padx=21,pady=(0,15))
-        self.main=tk.Frame(self.root,bg=BG);self.main.pack(side="left",fill="both",expand=True)
-        self.head=tk.Frame(self.main,bg=BG);self.head.pack(fill="x",padx=22,pady=(17,6))
-        self.heading=self.label(self.head,"",20,TEXT,True);self.heading.pack(side="left")
-        self.connection=self.label(self.head,"● غير متصل",10,RED,True);self.connection.pack(side="right")
-        self.state_bar=self.label(self.main,"",10,GOLD,True,anchor="w",wraplength=680);self.state_bar.pack(fill="x",padx=22)
-        self.banner=self.label(self.main,"جاهز للربط",10,MUTED,anchor="w",wraplength=730,justify="left");self.banner.pack(fill="x",padx=22,pady=(0,7))
-        viewport=tk.Frame(self.main,bg=BG);viewport.pack(fill="both",expand=True,padx=(22,9),pady=(0,12))
-        self.scroll=tk.Canvas(viewport,bg=BG,highlightthickness=0);self.scroll.pack(side="left",fill="both",expand=True)
-        bar=ttk.Scrollbar(viewport,orient="vertical",command=self.scroll.yview);bar.pack(side="right",fill="y")
-        self.scroll.configure(yscrollcommand=bar.set)
-        self.container=tk.Frame(self.scroll,bg=BG);self.body_id=self.scroll.create_window((0,0),window=self.container,anchor="nw");self.pages={};self.body=None
-        self.container.bind("<Configure>",lambda e:self.scroll.configure(scrollregion=self.scroll.bbox("all")))
-        self.scroll.bind("<Configure>",lambda e:self.scroll.itemconfigure(self.body_id,width=e.width))
-        self.root.bind_all("<MouseWheel>",self._wheel)
-    def _wheel(self,event):
-        if isinstance(event.widget,(ttk.Combobox,tk.Text,ttk.Treeview)): return
-        self.scroll.yview_scroll(-int(event.delta/120),"units")
-    def toast(self,message,color=MUTED): self.banner.config(text=str(message)[:350],fg=color);self.banner_time=time.monotonic()
-    def box(self,parent,title=None):
-        frame=tk.Frame(parent,bg=PANEL,padx=15,pady=13,highlightbackground=EDGE,highlightthickness=1)
-        if title: self.label(frame,title,12,GOLD,True).pack(anchor="w",pady=(0,10))
-        return frame
-    def field(self,parent,label,key,value="",secret=False):
-        self.label(parent,label,10,MUTED).pack(anchor="w",pady=(8,4))
-        v=tk.StringVar(value=str(value)); self.vars[key]=v
-        e=tk.Entry(parent,textvariable=v,show="•" if secret else "",bg=CARD,fg=TEXT,insertbackground=TEXT,relief="flat",font=("Segoe UI",11))
-        e.pack(fill="x",ipady=7); return e
-    def show(self,page):
-        if not self.testing and self.page=="Overview" and hasattr(self,"overlay") and self.chart_canvas.winfo_exists():self.persist_chart()
-        self.page=page; self.vars={}; self.scroll.yview_moveto(0)
-        if self.body is not None:
-            if self.body in self.pages.values():self.body.pack_forget()
-            else:self.body.destroy()
-        for name,b in self.nav.items(): b.configure(bg="#27313b" if name==page else "#111923",fg=GOLD if name==page else MUTED)
-        self.heading.config(text=TR.get(page,page))
-        if page in self.pages:
-            self.body=self.pages[page];self.body.pack(fill="both",expand=True);self.update_view();return
-        self.body=tk.Frame(self.container,bg=BG);self.body.pack(fill="both",expand=True)
-        if page in ("Overview","Strategies","Activity","Positions","Stats"):self.pages[page]=self.body
-        hints={"Strategies":"اختر طريقة واحدة. القواعد المحلية تعمل دون رصيد OpenRouter.","Risk & strategy":"تحدد هذه الحدود متى يسمح بفتح صفقة جديدة، ولا تغيّر الصفقات القائمة.","Exit":"تطبّق سياسة الإغلاق على الصفقات التالية فقط. الصفر يعطّل الخيار.","Lab":"جرّب القواعد دون إرسال أوامر إلى الوسيط.","Calendar":"الأوقات بالتوقيت العالمي. بيانات الأخبار من ملف تختاره أنت.","Activity":"اختر سطراً لقراءة السبب الكامل.","Account":"نوع الحساب يحدده MT5 تلقائياً. الحساب الحقيقي مقفل حتى تؤكده محلياً.","Services":"المفاتيح مشتركة على هذا الجهاز. خيارات النموذج مستقلة لكل حساب.","Preferences":"تُحفظ خيارات العرض تلقائياً. إعدادات التداول تحتاج زر الحفظ."}
-        if page in hints:self.label(self.body,hints[page],10,BLUE,wraplength=630).pack(anchor="e",pady=(0,8))
-        getattr(self,"view_"+page.lower().replace(" & ","_").replace(" ","_"))()
-    def view_overview(self):
-        tiles=tk.Frame(self.body,bg=BG);tiles.pack(fill="x")
-        for i,k in enumerate(("Balance","Equity","صافي اليوم (البوت)","Open positions")):
-            tiles.grid_columnconfigure(i,weight=1,uniform="tile")
-            tile=self.box(tiles);tile.grid(row=0,column=i,sticky="nsew",padx=(0,8) if i<3 else 0)
-            self.label(tile,k,10,MUTED).pack(anchor="w")
-            v=self.label(tile,"—",18,GOLD if i==0 else TEXT,True);v.pack(anchor="w",pady=(6,0))
-            setattr(self,"metric_"+str(i),v)
-        content=tk.Frame(self.body,bg=BG);content.pack(fill="x",pady=(11,0))
-        content.grid_columnconfigure(0,weight=3);content.grid_columnconfigure(1,weight=2)
-        chart=self.box(content);chart.grid(row=0,column=0,sticky="nsew",padx=(0,8))
-        chart_top=tk.Frame(chart,bg=PANEL);chart_top.pack(fill="x")
-        self.label(chart_top,"XAUUSDm",13,TEXT,True).pack(side="left")
-        frame=tk.StringVar(value=self.chart_frame)
-        chooser=ttk.Combobox(chart_top,textvariable=frame,values=("M1","M5","M15","M30","H1","H4"),state="readonly",width=5);chooser.pack(side="left",padx=6)
-        chooser.bind("<<ComboboxSelected>>",lambda e:self.switch_chart(frame.get()))
-        self.quote=self.label(chart_top,"—",11,GOLD,True);self.quote.pack(side="right")
-        self.chart_canvas=tk.Canvas(chart,bg=PANEL,highlightthickness=0,height=240,width=300)
-        self.chart_canvas.pack(fill="x",pady=(9,1));self.chart_canvas.bind("<Configure>",lambda e:self.draw_chart(force=True))
-        self.chart_time=self.label(chart,"بانتظار بيانات MT5",9,MUTED);self.chart_time.pack(anchor="w")
-        tools=tk.Frame(chart,bg=PANEL);tools.pack(fill="x")
-        for label,delta,pan in (("−",12,0),("+",-12,0),("‹",0,12),("›",0,-12)):
-            self.button(tools,label,lambda d=delta,p=pan:self.zoom_chart(d,p)).pack(side="left",padx=2)
-        self.overlay=tk.BooleanVar(value=self.overlay_value)
-        tk.Checkbutton(tools,text="EMA / S·R / SL·TP",variable=self.overlay,command=lambda:(self.persist_chart(),self.draw_chart(True)),bg=PANEL,fg=TEXT,selectcolor=CARD,activebackground=PANEL).pack(side="left")
-        self.chart_signature=None
-        engine=self.box(content,"محرك التنفيذ");engine.grid(row=0,column=1,sticky="nsew")
-        self.engine_status=self.label(engine,"متوقف",19,GOLD,True);self.engine_status.pack(anchor="w",pady=(0,5))
-        self.selected_label=self.label(engine,"—",11,TEXT,True,wraplength=260,justify="left");self.selected_label.pack(anchor="w")
-        self.mode_label=self.label(engine,"—",10,MUTED,wraplength=260);self.mode_label.pack(anchor="w",pady=(3,6))
-        self.signal=self.label(engine,"انتظار",13,GOLD,True);self.signal.pack(anchor="w")
-        self.reason=self.label(engine,"—",10,MUTED,wraplength=245,justify="left");self.reason.pack(anchor="w",pady=(4,7))
-        self.button(engine,"اختيار الاستراتيجية",lambda:self.show("Strategies")).pack(fill="x",side="bottom",pady=(4,0))
-        control=self.box(self.body);control.pack(fill="x",pady=(11,0))
-        self.toggle=self.button(control,"تشغيل",self.toggle_run,"gold");self.toggle.pack(side="left")
-        self.button(control,"حدود المخاطر",lambda:self.show("Risk & strategy")).pack(side="left",padx=7)
-        self.button(control,"Emergency close",self.emergency,"danger").pack(side="right")
-        self.button(control,"SMART AUTO",self.start_smart,"green").pack(side="left",padx=5)
-        manual=self.box(self.body,"تنفيذ يدوي · "+self.mode_text());manual.pack(fill="x",pady=(10,0))
-        self.manual_lot=tk.StringVar(value=str(self.settings.snapshot()["manual_lot"]))
-        self.label(manual,"Lot (0 = محسوب حسب المخاطر)",10,MUTED).pack(side="left")
-        tk.Entry(manual,textvariable=self.manual_lot,width=7,bg=CARD,fg=TEXT,insertbackground=TEXT,relief="flat",font=("Segoe UI",12)).pack(side="left",padx=8,ipady=6)
-        self.button(manual,"BUY  شراء",lambda:self.manual("BUY"),"green").pack(side="left",padx=4)
-        self.button(manual,"SELL  بيع",lambda:self.manual("SELL"),"danger").pack(side="left",padx=4)
-        services=self.box(self.body);services.pack(fill="x",pady=(11,0))
-        self.status_labels={}
-        for i,title in enumerate(("MT5 / Exness","Telegram","AI engine","Execution")):
-            services.grid_columnconfigure(i,weight=1,uniform="health")
-            cell=tk.Frame(services,bg=PANEL);cell.grid(row=0,column=i,sticky="ew",padx=5)
-            self.label(cell,title,10,MUTED).pack(anchor="w")
-            value=self.label(cell,"—",10,TEXT,True,wraplength=145,justify="left");value.pack(anchor="w",pady=(5,0));self.status_labels[title]=value
-        self.update_view()
-    def switch_chart(self,frame):
-        self.chart_frame=frame;self.chart_data=[];self.chart_at=0;self.chart_offset=0;self.persist_chart();self.draw_chart(True)
-    def zoom_chart(self,delta,pan):
-        self.chart_count=max(24,min(120,self.chart_count+delta))
-        self.chart_offset=max(0,min(max(0,len(self.chart_data)-self.chart_count),self.chart_offset+pan))
-        self.persist_chart();self.draw_chart(True)
-    def start_smart(self):
-        if not self.ready() or not messagebox.askyesno("Smart Auto",self.mode_text()+" · تشغيل الاختيار الآلي وإرسال أوامر؟"):return
-        def job():
-            self.controller.configure({"school":"SmartAuto"});self.controller.set_enabled(True)
-        self.task("تشغيل Smart Auto…",job,lambda _:self.update_view())
-    def manual(self,action):
-        try:
-            lot=float(self.manual_lot.get().replace(",","."))
-            if not math.isfinite(lot) or lot<0:raise ValueError()
-        except ValueError:self.toast("أدخل حجم لوت صالحاً (0 = تلقائي)",RED);return
-        if not self.ready() or not messagebox.askyesno(self.mode_text()+" "+action,"إرسال "+action+" على XAUUSDm بحجم "+("محسوب" if lot==0 else str(lot))+"؟ سيتم إيقاف الدخول الآلي. سيتم التحقق من المخاطر قبل التنفيذ."):return
-        self.task("إرسال أمر "+self.mode_text(),lambda:self.controller.manual_trade(action,lot),lambda r:self.toast(f"تم تأكيد {action} #{r['order']} | Lot {r['volume']} | {r['latency_ms']:.0f} ms",GREEN))
-    def draw_chart(self,force=False):
-        if self.page!="Overview" or not hasattr(self,"chart_canvas"):return
-        cv=self.chart_canvas;w=max(1,cv.winfo_width());h=max(1,cv.winfo_height())
-        signature=(self.chart_frame,self.chart_count,self.chart_offset,self.overlay.get(),w,h,tuple((r["time"],r["close"]) for r in self.chart_data),tuple((p["price"],p["sl"],p["tp"]) for p in (self.portfolio_data or {}).get("positions",[])))
-        if not force and signature==self.chart_signature:return
-        self.chart_signature=signature;cv.delete("all")
-        if w<60 or h<50:return
-        end=len(self.chart_data)-self.chart_offset;rows=self.chart_data[max(0,end-self.chart_count):end]
-        if not rows:
-            cv.create_text(w/2,h/2,text="بانتظار بيانات الأسعار من MT5",fill=MUTED,font=("Segoe UI",11));return
-        ll=min(r["low"] for r in rows);hh=max(r["high"] for r in rows)
-        span=max(hh-ll,.01);ll-=span*.06;hh+=span*.06
-        x0=7;x1=max(10,w-57);y0=10;y1=h-23
-        y=lambda val:y1-(val-ll)/(hh-ll)*(y1-y0)
+def fmt_time(t):return datetime.datetime.fromtimestamp(t,datetime.timezone.utc).strftime("%m/%d %H:%M")
+def num(x):return float(str(x).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫","01234567890123456789.")).replace(",","."))
+def label(text="",kind="",wrap=False):
+    x=W.QLabel(text)
+    x.setTextFormat(C.Qt.PlainText);x.setWordWrap(wrap)
+    if kind:x.setProperty("kind",kind)
+    return x
+def frame(kind="card"):
+    w=W.QFrame();w.setObjectName(kind);return w
+def vl(w,margin=14,spacing=9):
+    l=W.QVBoxLayout(w);l.setContentsMargins(margin,margin,margin,margin);l.setSpacing(spacing);return l
+def hl(w=None,margin=0,spacing=8):
+    l=W.QHBoxLayout(w) if w else W.QHBoxLayout();l.setContentsMargins(margin,margin,margin,margin);l.setSpacing(spacing);return l
+def button(text,fn,kind="secondary",height=36):
+    b=W.QPushButton(text);b.setProperty("kind",kind);b.setMinimumHeight(height);b.setCursor(C.Qt.PointingHandCursor)
+    b.clicked.connect(lambda checked=False:fn());return b
+def heading(text,sub=None):
+    f=W.QWidget();l=vl(f,0,3);l.addWidget(label(text,"section"))
+    if sub:l.addWidget(label(sub,"muted",True))
+    return f
+def edit(v="",secret=False):
+    w=W.QLineEdit(str(v));w.setMinimumHeight(32);w.setMaximumHeight(38);w.setLayoutDirection(C.Qt.LeftToRight)
+    if secret:w.setEchoMode(W.QLineEdit.Password)
+    return w
+def table(headers):
+    t=W.QTableWidget(0,len(headers));t.setHorizontalHeaderLabels(headers);t.verticalHeader().hide()
+    t.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch)
+    t.setEditTriggers(W.QAbstractItemView.NoEditTriggers);t.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+    t.setSelectionMode(W.QAbstractItemView.SingleSelection);t.setAlternatingRowColors(True);t.setShowGrid(False)
+    t.verticalHeader().setDefaultSectionSize(34);t.setMinimumHeight(130);return t
+def rows(t,values):
+    sig=tuple(tuple(str(x) for x in r) for r in values)
+    if getattr(t,"sig",None)==sig:return
+    t.sig=sig;t.setUpdatesEnabled(False);t.setRowCount(len(values))
+    for i,r in enumerate(values):
+        for j,v in enumerate(r):
+            item=W.QTableWidgetItem(str(v));item.setTextAlignment(C.Qt.AlignCenter)
+            if str(v).startswith("+"):item.setForeground(G.QColor(GREEN))
+            elif str(v).startswith("-"):item.setForeground(G.QColor(RED))
+            t.setItem(i,j,item)
+    t.setUpdatesEnabled(True)
+
+class CandleChart(W.QWidget):
+    viewChanged=C.Signal(int,int)
+    def __init__(self):
+        super().__init__();self.candles=[];self.positions=[];self.bid=None;self.ask=None
+        self.count=60;self.offset=0;self.overlay=True;self.cursor=None;self.frame="M5";self.testing=False
+        self.setMouseTracking(True);self.setMinimumHeight(190);self.setSizePolicy(W.QSizePolicy.Expanding,W.QSizePolicy.Expanding)
+    def data(self,candles,positions,bid,ask):
+        if (self.candles,self.positions,self.bid,self.ask)!=(candles,positions,bid,ask):
+            self.candles,self.positions,self.bid,self.ask=candles,positions,bid,ask;self.update()
+    def change(self,delta=0,pan=0):
+        self.count=max(18,min(120,self.count+delta));self.offset=max(0,min(max(0,len(self.candles)-self.count),self.offset+pan))
+        self.viewChanged.emit(self.count,self.offset);self.update()
+    def wheelEvent(self,e):self.change(-8 if e.angleDelta().y()>0 else 8);e.accept()
+    def mouseMoveEvent(self,e):
+        self.cursor=e.position() if hasattr(e,"position") else e.localPos();self.update()
+    def leaveEvent(self,e):self.cursor=None;self.update()
+    def paintEvent(self,e):
+        p=G.QPainter(self);p.setRenderHint(G.QPainter.Antialiasing);p.fillRect(self.rect(),G.QColor("#0d1521"))
+        w,h=self.width(),self.height();plot=C.QRectF(12,13,max(1,w-81),max(1,h-49))
+        data=self.candles[max(0,len(self.candles)-self.offset-self.count):len(self.candles)-self.offset]
+        p.setFont(G.QFont("Segoe UI",9))
+        if not data:
+            p.setPen(G.QColor(MUTED));p.drawText(self.rect(),C.Qt.AlignCenter,"لا توجد شموع متصلة • MT5");return
+        lo=min(r["low"] for r in data);hi=max(r["high"] for r in data)
+        pad=max((hi-lo)*.09,.05);lo-=pad;hi+=pad;span=hi-lo
+        height=plot.height()*.82; price_y=lambda v:plot.top()+(hi-v)*height/span
+        step=plot.width()/len(data)
         for i in range(5):
-            price=ll+(hh-ll)*i/4;yy=y(price)
-            cv.create_line(x0,yy,x1,yy,fill=EDGE,dash=(3,4))
-            cv.create_text(w-5,yy,text=f"{price:.2f}",anchor="e",fill=MUTED,font=("Segoe UI",8))
-        dx=(x1-x0)/len(rows);bw=max(1,dx*.55)
-        for i,r in enumerate(rows):
-            x=x0+(i+.5)*dx;color=GREEN if r["close"]>=r["open"] else RED
-            cv.create_line(x,y(r["high"]),x,y(r["low"]),fill=color)
-            top=min(y(r["open"]),y(r["close"]));bottom=max(top+1,max(y(r["open"]),y(r["close"])))
-            cv.create_rectangle(x-bw/2,top,x+bw/2,bottom,fill=color,outline=color)
-        volumes=[r.get("tick_volume",0) for r in rows];vmax=max(volumes+[1])
-        for i,v in enumerate(volumes):
-            x=x0+(i+.5)*dx;cv.create_rectangle(x-bw/2,y1-22*v/vmax,x+bw/2,y1,fill="#364453",outline="")
-        if self.overlay.get():
-            ema=rows[0]["close"];pts=[]
-            for i,r in enumerate(rows):
-                ema+=(r["close"]-ema)*2/21;pts.extend((x0+(i+.5)*dx,y(ema)))
-            if len(pts)>3:cv.create_line(*pts,fill=GOLD,width=2)
-            levels=[(min(r["low"] for r in rows),"S",BLUE),(max(r["high"] for r in rows),"R",BLUE)]
-            for p in (self.portfolio_data or {}).get("positions",[]):
-                levels.extend((p[k],label,color) for k,label,color in (("price","IN",GOLD),("sl","SL",RED),("tp","TP",GREEN)))
-            for value,label,color in levels:
-                if ll<=value<=hh:
-                    yy=y(value);cv.create_line(x0,yy,x1,yy,fill=color,dash=(4,4));cv.create_text(x0+2,yy-5,text=label,fill=color,anchor="w",font=("Segoe UI",8))
-        for i in sorted({0,len(rows)//2,len(rows)-1}):
-            x=x0+(i+.5)*dx
-            cv.create_text(min(x1-10,max(20,x)),h-10,text=datetime.datetime.fromtimestamp(rows[i]["time"],datetime.timezone.utc).strftime("%H:%M"),fill=MUTED,font=("Segoe UI",8))
-    def view_strategies(self):
-        current=self.settings.snapshot()["school"]
-        intro=self.box(self.body);intro.pack(fill="x",pady=(0,10))
-        self.label(intro,"اختر محرك التداول",16,TEXT,True).pack(anchor="w")
-        self.label(intro,"القواعد المحلية لا تحتاج OpenRouter. AI وHybrid يحتاجان مفتاحاً صالحاً. تغيير الاستراتيجية يوقف فتح صفقات جديدة.",10,MUTED,wraplength=720,justify="left").pack(anchor="w",pady=(5,0))
-        grid=tk.Frame(self.body,bg=BG);grid.pack(fill="x")
-        self.strategy_buttons={}
+            price=hi-span*i/4;y=price_y(price);p.setPen(G.QPen(G.QColor("#253346"),1,C.Qt.DotLine))
+            p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
+            p.setPen(G.QColor(MUTED));p.drawText(C.QRectF(plot.right()+5,y-9,62,18),C.Qt.AlignVCenter,f"{price:.2f}")
+        maxvol=max(1,max(r["tick_volume"] for r in data));avg=data[0]["close"];path=G.QPainterPath()
+        for i,r in enumerate(data):
+            x=plot.left()+step*(i+.5);color=G.QColor(GREEN if r["close"]>=r["open"] else RED)
+            p.setPen(G.QPen(color,1));p.drawLine(C.QPointF(x,price_y(r["high"])),C.QPointF(x,price_y(r["low"])))
+            top=min(price_y(r["open"]),price_y(r["close"]));bottom=max(price_y(r["open"]),price_y(r["close"]))
+            bw=max(1,min(11,step*.63));p.fillRect(C.QRectF(x-bw/2,top,bw,max(2,bottom-top)),color)
+            color.setAlpha(100);vh=plot.height()*.13*r["tick_volume"]/maxvol
+            p.fillRect(C.QRectF(x-bw/2,plot.bottom()-vh,bw,vh),color)
+            avg+=2/22*(r["close"]-avg)
+            if i:path.lineTo(x,price_y(avg))
+            else:path.moveTo(x,price_y(avg))
+        if self.overlay:
+            p.setPen(G.QPen(G.QColor(GOLD),1.6));p.drawPath(path)
+            levels=[(min(r["low"] for r in data[-20:]),"S",MUTED),(max(r["high"] for r in data[-20:]),"R",MUTED)]
+            for pos in self.positions:
+                levels += [(pos.get("sl",0),"SL",RED),(pos.get("tp",0),"TP",GREEN)]
+            for val,name,col in levels:
+                if lo<val<hi:
+                    y=price_y(val);p.setPen(G.QPen(G.QColor(col),1,C.Qt.DashLine));p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
+                    p.drawText(C.QPointF(plot.left()+3,y-3),name)
+        if self.bid is not None and lo<=self.bid<=hi:
+            y=price_y(self.bid);p.setPen(G.QPen(G.QColor(GREEN),1,C.Qt.DotLine));p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
+            p.fillRect(C.QRectF(plot.right()+2,y-9,64,18),G.QColor("#17634f"));p.setPen(G.QColor(TEXT));p.drawText(C.QRectF(plot.right()+3,y-9,63,18),C.Qt.AlignCenter,f"{self.bid:.2f}")
+        for i in (0,len(data)//2,len(data)-1):
+            x=plot.left()+step*(i+.5);p.setPen(G.QColor(MUTED));p.drawText(C.QRectF(max(4,min(x-36,plot.right()-72)),plot.bottom()+6,72,17),C.Qt.AlignCenter,fmt_time(data[i]["time"])[6:])
+        if self.cursor and plot.contains(self.cursor):
+            x,y=self.cursor.x(),self.cursor.y();i=max(0,min(len(data)-1,int((x-plot.left())/step)));r=data[i]
+            p.setPen(G.QPen(G.QColor("#8da2b9"),1,C.Qt.DashLine));p.drawLine(C.QPointF(x,plot.top()),C.QPointF(x,plot.bottom()));p.drawLine(C.QPointF(plot.left(),y),C.QPointF(plot.right(),y))
+            msg=f"{fmt_time(r['time'])} UTC  •  O {r['open']:.2f}  H {r['high']:.2f}  L {r['low']:.2f}  C {r['close']:.2f}"
+            p.fillRect(C.QRectF(12,12,min(plot.width(),440),23),G.QColor("#24374a"));p.setPen(G.QColor(TEXT));p.drawText(C.QRectF(16,12,min(plot.width()-4,436),23),C.Qt.AlignVCenter,msg)
+
+class Terminal(W.QMainWindow):
+    def __init__(self,testing=False,settings=None):
+        super().__init__();self.testing=testing;self.settings=settings or Settings();self.config=self.settings.snapshot()
+        self.bridge=GoldMT5Connector();self.journal=Journal(":memory:" if testing else None)
+        self.ai=AIEngine();self.controller=Controller(self.bridge,self.settings,self.journal,self.ai)
+        self.telegram=Telegram(self.settings,self.controller,self.journal);self.controller.notify=self.telegram.notify
+        self.mode=self.config.get("workspace_mode") or ("LIVE" if self.config["last_profile"].startswith("LIVE|") else "DEMO");self.stop_epoch=0
+        self.config=workspace_config(self.config,self.mode)
+        self.events=queue.Queue();self.busy=False;self.polling=False;self.closing=False;self.allow_close=False;self.cancel_restore=False
+        self.status={};self.portfolio=None;self.stats=[];self.logs=[];self.paper={};self.pending_send=False
+        self.candles=[];self.chart_at=0;self.portfolio_at=0;self.generation=0;self.page="Overview";self.page_widgets={};self.fields={};self.bound_fields=[]
+        self.frame_name=self.config.get("chart_frame","M5");self.last_poll=0;self.active=False;self.signal={};self.reason="بانتظار الربط"
+        self.setWindowTitle("GOLD AI  |  Trading Terminal");self.setWindowFlags(C.Qt.Window|C.Qt.FramelessWindowHint)
+        self.setMinimumSize(980,600);self.resize(1366,768);self.build_shell();self.theme();self.navigate("Overview")
+        self.shortcut("F11",self.fullscreen);self.shortcut("Escape",lambda:self.showNormal() if self.isFullScreen() else None)
+        self.shortcut("Ctrl+Q",self.request_exit)
+        if not testing:
+            threading.Thread(target=self.controller.run,daemon=True).start();threading.Thread(target=self.controller.run_monitor,daemon=True).start()
+            self.timer=C.QTimer(self);self.timer.timeout.connect(self.pump);self.timer.start(80)
+            self.poll_timer=C.QTimer(self);self.poll_timer.timeout.connect(self.poll);self.poll_timer.start(1000)
+            C.QTimer.singleShot(400,self.restore)
+        if self.settings.warning:self.toast(self.settings.warning,True)
+    def shortcut(self,key,fn):
+        cls=getattr(G,"QShortcut",None) or W.QShortcut
+        obj=cls(G.QKeySequence(key),self);obj.activated.connect(fn)
+    def theme(self):
+        accent=GOLD if self.mode=="LIVE" else "#5bd9bc";surface="#211f25" if self.mode=="LIVE" else PANEL;base="#141318" if self.mode=="LIVE" else BG
+        sidebg="#211c24" if self.mode=="LIVE" else "#101925";metricbg="#25232b" if self.mode=="LIVE" else "#172231"
+        self.setStyleSheet(f"""
+        QWidget {{color:{TEXT};font-family:"Segoe UI","Noto Sans Arabic",sans-serif;font-size:13px;}}
+        QMainWindow,QWidget#root {{background:{base};}}
+        QFrame#sidebar {{background:{sidebg};border:0;border-left:1px solid {EDGE};}}
+        QFrame#top {{background:{sidebg};border:0;border-bottom:1px solid {EDGE};}}
+        QFrame#card,QFrame#metric {{background:{surface};border:1px solid {EDGE};border-radius:11px;}}
+        QFrame#metric {{background:{metricbg};}}
+        QFrame#hero {{background:#182939;border:1px solid #34495c;border-radius:11px;}}
+        QLabel {{background:transparent;border:none;}}
+        QLabel[kind="title"] {{font-size:23px;font-weight:700;}}
+        QLabel[kind="section"] {{font-size:16px;font-weight:650;}}
+        QLabel[kind="metric"] {{font-size:25px;font-weight:700;color:{TEXT};}}
+        QLabel[kind="brand"] {{font-size:22px;font-weight:800;color:{GOLD};}}
+        QLabel[kind="muted"] {{color:{MUTED};font-size:12px;}}
+        QLabel[kind="accent"] {{color:{accent};font-weight:650;}}
+        QLabel[kind="success"] {{color:{GREEN};font-weight:650;}}
+        QLabel[kind="danger"] {{color:{RED};font-weight:650;}}
+        QPushButton {{background:#25364a;border:1px solid #344961;border-radius:7px;padding:5px 12px;font-weight:600;}}
+        QPushButton:hover {{background:#344a60;border-color:{accent};}}
+        QPushButton:pressed {{background:#192635;}}
+        QPushButton:disabled {{background:#17212d;color:#637487;border-color:#26313e;}}
+        QPushButton[kind="primary"] {{background:{accent};color:#10221f;border-color:{accent};}}
+        QPushButton[kind="primary"]:hover {{background:#dbf6ed;}}
+        QPushButton[kind="buy"] {{background:#167153;border-color:#20956f;color:white;}}
+        QPushButton[kind="sell"] {{background:#783b49;border-color:#9c4b5c;color:white;}}
+        QPushButton[kind="danger"] {{background:#382530;color:{RED};border-color:#74434d;}}
+        QPushButton[kind="nav"] {{text-align:right;background:transparent;border:none;color:{MUTED};padding:10px 13px;border-radius:7px;}}
+        QPushButton[kind="nav"]:checked {{background:#243a49;color:{accent};border-right:3px solid {accent};}}
+        QPushButton[kind="nav"]:hover {{background:#1b2b3a;color:{TEXT};}}
+        QPushButton[kind="mode"] {{background:#182635;color:{MUTED};}}
+        QPushButton[kind="mode"]:checked {{color:#111a20;background:{accent};border-color:{accent};}}
+        QLineEdit,QComboBox,QSpinBox,QDoubleSpinBox,QPlainTextEdit {{background:#0e1824;border:1px solid #304259;border-radius:7px;padding:7px 10px;selection-background-color:#37695e;}}
+        QLineEdit:focus,QComboBox:focus {{border:1px solid {accent};}}
+        QComboBox QAbstractItemView {{background:#172537;selection-background-color:#304b5a;color:{TEXT};}}
+        QTableWidget {{background:#111c29;alternate-background-color:#162433;border:1px solid {EDGE};border-radius:8px;selection-background-color:#314a5e;}}
+        QHeaderView::section {{background:#213447;color:#b8cbdc;border:none;padding:9px;font-weight:600;}}
+        QTabWidget::pane {{border:0;}} QTabBar::tab {{background:#182536;color:{MUTED};padding:10px 17px;border-radius:6px;margin:2px;}}
+        QTabBar::tab:selected {{background:#284454;color:{accent};}}
+        QScrollArea,QScrollArea > QWidget > QWidget,QWidget#formContent {{border:0;background:{base};}} QScrollBar:vertical {{width:8px;background:#101b28;border:0;}}
+        QScrollBar::handle:vertical {{background:#3a5064;border-radius:4px;min-height:26px;}}
+        QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;}}
+        QCheckBox {{spacing:9px;padding:5px;}} QToolTip {{background:#22354a;color:{TEXT};border:1px solid {EDGE};}}
+        QMessageBox,QInputDialog,QFileDialog {{background:#152130;}}
+        QPushButton:disabled {{background:#17212d;color:#637487;border-color:#26313e;}}
+        """)
+    def build_shell(self):
+        root=W.QWidget();root.setObjectName("root");self.setCentralWidget(root);outer=vl(root,0,0)
+        top=frame("top");top.setFixedHeight(64);bar=hl(top,12,8)
+        self.exit_btn=button("×  خروج",self.request_exit,"danger",34);bar.addWidget(self.exit_btn)
+        bar.addWidget(button("—",self.showMinimized,height=34));bar.addWidget(button("⛶",self.fullscreen,height=34))
+        self.conn=label("● غير متصل","muted");bar.addSpacing(8);bar.addWidget(self.conn);bar.addStretch(1)
+        self.demo_btn=button("DEMO  تجريبي",lambda:self.switch_mode("DEMO"),"mode");self.live_btn=button("LIVE  حقيقي",lambda:self.switch_mode("LIVE"),"mode")
+        for b in (self.demo_btn,self.live_btn):b.setCheckable(True);b.setMinimumWidth(128);bar.addWidget(b)
+        bar.addStretch(1);brand=label("◆  GOLD AI","brand");bar.addWidget(brand);bar.addWidget(label("EXNESS\nXAUUSDm","muted"))
+        outer.addWidget(top);body=W.QWidget();body_l=hl(body,0,0);outer.addWidget(body,1)
+        main=W.QWidget();main_l=vl(main,16,7);body_l.addWidget(main,1)
+        head=W.QWidget();head.setFixedHeight(35);h=hl(head);self.subtitle=label("","muted");h.addWidget(self.subtitle);h.addStretch(1);self.title=label("","title");h.addWidget(self.title);main_l.addWidget(head)
+        self.workspace_note=label("","accent",True);self.workspace_note.setFixedHeight(24);main_l.addWidget(self.workspace_note)
+        self.stack=W.QStackedWidget();main_l.addWidget(self.stack,1)
+        footer=hl();self.banner=label("جاهز","muted");self.banner.setWordWrap(False);self.banner.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred);footer.addWidget(self.banner,1)
+        self.engine_footer=label("المحرك متوقف","muted");footer.addWidget(self.engine_footer);main_l.addLayout(footer)
+        side=frame("sidebar");side.setFixedWidth(198);sl=vl(side,13,7);body_l.addWidget(side)
+        self.side_status=label("مساحة التداول","section");sl.addWidget(self.side_status);sl.addWidget(label("الذهب • حساب Standard","muted"))
+        self.nav={}
+        for key,(title,_) in PAGES.items():
+            b=button(title,lambda k=key:self.navigate(k),"nav",43);b.setCheckable(True);sl.addWidget(b);self.nav[key]=b
+        sl.addStretch(1);self.side_account=label("—","accent",True);sl.addWidget(self.side_account)
+        self.side_state=label("","muted",True);sl.addWidget(self.side_state);sl.addWidget(label("GOLD AI  /  "+VERSION,"muted"))
+    def toast(self,message,error=False):
+        self.banner.setText(safe_text(str(message),[self.config.get("telegram_token",""),self.config.get("openrouter_key","")],220))
+        self.banner.setStyleSheet("color:"+ (RED if error else GREEN));self.banner.setToolTip(self.banner.text())
+    def fullscreen(self):
+        if self.isFullScreen():self.showNormal()
+        else:self.showFullScreen()
+    def mode_buttons(self):
+        self.demo_btn.setChecked(self.mode=="DEMO");self.live_btn.setChecked(self.mode=="LIVE")
+        live=self.mode=="LIVE";self.side_status.setText("التداول الحقيقي" if live else "التداول التجريبي")
+        self.workspace_note.setText("LIVE  |  أموال حقيقية • التنفيذ مقفل حتى التأكيد المحلي" if live and not self.bridge.permit else "LIVE  |  أموال حقيقية • تفعيل الجلسة" if live else "DEMO  |  بيئة اختبار • لا أموال حقيقية")
+    def navigate(self,key):
+        if key not in PAGES:return
+        self.page=key;self.last_status_signature=None
+        if key not in self.page_widgets:
+            widget=getattr(self,"page_"+key.lower())();self.page_widgets[key]=widget;self.stack.addWidget(widget)
+        self.stack.setCurrentWidget(self.page_widgets[key]);self.title.setText(PAGES[key][0]);self.subtitle.setText(PAGES[key][1])
+        for k,b in self.nav.items():b.setChecked(k==key)
+        self.mode_buttons();self.render()
+    def clear_pages(self):
+        for w in self.page_widgets.values():self.stack.removeWidget(w);w.deleteLater()
+        self.page_widgets={};self.fields={};self.bound_fields=[];self.navigate("Overview")
+    def scroll(self,w):
+        a=W.QScrollArea();a.setWidgetResizable(True);w.setObjectName("formContent");a.viewport().setAutoFillBackground(False);a.setWidget(w);return a
+    def tabbed(self,tabs):
+        t=W.QTabWidget();t.setLayoutDirection(C.Qt.RightToLeft)
+        for name,w in tabs:t.addTab(w,name)
+        return t
+    def card(self,title=None,sub=None):
+        f=frame();l=vl(f)
+        if title:l.addWidget(heading(title,sub))
+        return f,l
+    def controls(self,l,items):
+        r=hl()
+        for title,fn,kind in items:r.addWidget(button(title,fn,kind))
+        r.addStretch(1);l.addLayout(r);return r
+    def page_overview(self):
+        w=W.QWidget();l=vl(w,0,10)
+        metrics=hl(spacing=10);self.metrics=[]
+        for title in ("الرصيد","قيمة الحساب الحالية","صافي اليوم · البوت","مراكز الذهب"):
+            m=frame("metric");m.setFixedHeight(86);ml=vl(m,12,3);ml.addWidget(label(title,"muted"));v=label("—","metric");ml.addWidget(v);self.metrics.append(v);metrics.addWidget(m,1)
+        l.addLayout(metrics)
+        middle=hl(spacing=10);chartcard,cl=self.card();chartcard.setSizePolicy(W.QSizePolicy.Expanding,W.QSizePolicy.Expanding)
+        cr=hl();cr.addWidget(label("XAUUSDm","section"));self.quote=label("—","accent");cr.addWidget(self.quote);cr.addStretch(1)
+        self.frame_combo=W.QComboBox();self.frame_combo.addItems(FRAMES);self.frame_combo.setCurrentText(self.frame_name);self.frame_combo.currentTextChanged.connect(self.set_frame);cr.addWidget(self.frame_combo)
+        cl.addLayout(cr);self.chart=CandleChart();self.chart.frame=self.frame_name
+        cfg=self.config;self.chart.count=cfg.get("chart_count",48);self.chart.offset=cfg.get("chart_offset",0);self.chart.overlay=cfg.get("overlay",True);self.chart.viewChanged.connect(self.chart_view)
+        cl.addWidget(self.chart,1);tools=hl(spacing=4)
+        for title,fn in [("−",lambda:self.chart.change(8)),("+",lambda:self.chart.change(-8)),("‹",lambda:self.chart.change(pan=10)),("›",lambda:self.chart.change(pan=-10))]:
+            b=button(title,fn,height=28);b.setFixedWidth(35);tools.addWidget(b)
+        self.overlay=W.QCheckBox("EMA / S-R / SL-TP");self.overlay.setChecked(self.chart.overlay);self.overlay.toggled.connect(self.overlay_change);tools.addWidget(self.overlay)
+        tools.addStretch(1);self.chart_info=label("شموع مغلقة • UTC","muted");tools.addWidget(self.chart_info);cl.addLayout(tools);middle.addWidget(chartcard,7)
+        engine,el=self.card("محرك التنفيذ")
+        engine.setMinimumWidth(260);engine.setMaximumWidth(322)
+        self.engine=label("■ متوقف","section");el.addWidget(self.engine);self.strategy=label("—","accent",True);el.addWidget(self.strategy)
+        self.ai_status=label("—","muted",True);el.addWidget(self.ai_status);el.addSpacing(4)
+        self.signal_label=label("بانتظار السوق","section",True);el.addWidget(self.signal_label)
+        self.signal_reason=label("بانتظار الربط","muted",True);self.signal_reason.setMinimumHeight(42);self.signal_reason.setMaximumHeight(70);el.addWidget(self.signal_reason)
+        el.addStretch(1);self.monitor=label("مراقب الخروج —","muted",True);el.addWidget(self.monitor)
+        el.addWidget(button("اختيار الاستراتيجية",lambda:self.navigate("Strategies")))
+        middle.addWidget(engine,3);l.addLayout(middle,1)
+        action,al=self.card();al.setContentsMargins(12,9,12,9);ar=hl();self.start_btn=button("▶ تشغيل الدخول",self.start,"primary",40);ar.addWidget(self.start_btn)
+        ar.addWidget(button("■ إيقاف الدخول",self.stop,"danger",40));ar.addWidget(button("SMART AUTO",lambda:self.select_school("SmartAuto",True),"secondary",40))
+        ar.addStretch(1);ar.addWidget(button("إغلاق طارئ",self.emergency,"danger",40));al.addLayout(ar)
+        manual=hl();manual.addWidget(label("تنفيذ يدوي","section"));self.lot=edit(cfg.get("manual_lot",0));self.lot.setFixedWidth(77);manual.addWidget(label("Lot (0 = حسب المخاطر)","muted"));manual.addWidget(self.lot)
+        self.buy=button("BUY  شراء",lambda:self.manual("BUY"),"buy");self.sell=button("SELL  بيع",lambda:self.manual("SELL"),"sell")
+        manual.addWidget(self.buy);manual.addWidget(self.sell);manual.addStretch(1);self.manual_note=label("تأكيد قبل التنفيذ","muted");manual.addWidget(self.manual_note);al.addLayout(manual);l.addWidget(action)
+        return w
+    def page_strategies(self):
+        w=W.QWidget();l=vl(w,0,10);intro,il=self.card("اختيار محرك الدخول","اختيار الطريقة يحفظ للحساب الحالي؛ التنفيذ لا يبدأ إلا بأمر تشغيل.");self.school_label=label("—","accent");il.addWidget(self.school_label);l.addWidget(intro)
+        area=W.QWidget();g=W.QGridLayout(area);g.setContentsMargins(0,0,0,0);g.setSpacing(9);self.school_buttons={}
         for i,(key,(name,desc,mode)) in enumerate(CATALOG.items()):
-            grid.grid_columnconfigure(i%2,weight=1,uniform="strategy")
-            card=self.box(grid);card.grid(row=i//2,column=i%2,sticky="nsew",padx=(0,7) if i%2==0 else 0,pady=(0,8))
-            row=tk.Frame(card,bg=PANEL);row.pack(fill="x")
-            self.label(row,name,13,TEXT,True).pack(side="left")
-            self.label(row,mode,9,GOLD,True).pack(side="right")
-            self.label(card,desc,10,MUTED,wraplength=305,justify="left").pack(anchor="w",pady=(8,10))
-            b=self.button(card,"✓ محددة" if key==current else "اختيار",lambda k=key:self.select_strategy(k),"gold" if key==current else "normal")
-            b.pack(fill="x",side="bottom");self.strategy_buttons[key]=b
-    def select_strategy(self,key):
-        self.task("حفظ الاستراتيجية وإيقاف التنفيذ…",lambda:self.controller.configure({"school":key}),lambda _:self.strategy_saved())
-    def strategy_saved(self):
-        if self.page=="Strategies":self.update_view()
-        self.toast("حُفظت الاستراتيجية. اضغط تشغيل لبدء الدخول.",GREEN)
-    def table(self,parent,columns,height=6):
-        outer=tk.Frame(parent,bg=PANEL);outer.pack(fill="x",pady=(5,8))
-        tv=ttk.Treeview(outer,columns=[k for k,_,_ in columns],show="headings",height=height)
-        sb=ttk.Scrollbar(outer,orient="vertical",command=tv.yview);tv.configure(yscrollcommand=sb.set)
-        tv.pack(side="left",fill="both",expand=True);sb.pack(side="right",fill="y")
-        for k,title,width in columns:tv.heading(k,text=title);tv.column(k,width=width,minwidth=52,anchor="center")
-        tv.tag_configure("profit",foreground=GREEN);tv.tag_configure("loss",foreground=RED)
-        return tv
-    def view_positions(self):
-        panel=self.box(self.body,"صفقات البوت المفتوحة · XAUUSDm");panel.pack(fill="x")
-        self.positions_note=self.label(panel,"بانتظار بيانات الحساب",10,MUTED);self.positions_note.pack(anchor="w")
-        self.position_table=self.table(panel,[("ticket","Ticket",85),("side","اتجاه",55),("vol","Lot",55),("price","الدخول",80),("sl","SL",75),("tp","TP",75),("pnl","P/L",78)],5)
-        self.button(panel,"إغلاق طارئ",self.emergency,"danger").pack(side="bottom",anchor="e")
-        self.button(panel,"إغلاق الصفقة المحددة",self.close_selected,"danger").pack(anchor="w")
-        self.position_signature=None
-        history=self.box(self.body,"سجل الإغلاقات من MT5 · آخر 7 أيام");history.pack(fill="x",pady=(10,0))
-        self.history_table=self.table(history,[("ticket","Deal",95),("time","الوقت UTC",140),("vol","Lot",65),("price","السعر",100),("pnl","صافي الإغلاق",115)],7)
-        self.label(history,"يشمل عمليات خروج البوت فقط؛ صافي اليوم يشمل رسوم صفقات الدخول والخروج أيضاً.",9,MUTED,wraplength=650).pack(anchor="w")
-        self.render_positions()
-    def close_selected(self):
-        sel=self.position_table.selection()
-        if not sel:self.toast("اختر صفقة من الجدول",RED);return
-        ticket=int(self.position_table.item(sel[0],"values")[0])
-        if self.ready() and messagebox.askyesno("إغلاق "+self.mode_text(),f"إيقاف الدخول الآلي وإغلاق الصفقة #{ticket} فقط؟"):
-            self.task("إغلاق…",lambda:self.controller.close_one(ticket),lambda _:self.toast("تم تأكيد الإغلاق",GREEN))
-    def render_positions(self):
-        if self.page!="Positions":return
-        p=self.portfolio_data
-        if self.position_signature==p:return
-        self.position_signature=p
-        for tv in (self.position_table,self.history_table):
-            tv.delete(*tv.get_children())
-        if p is None:self.positions_note.config(text="لا توجد بيانات مؤكدة من الحساب",fg=MUTED);return
-        self.positions_note.config(text=f"المفتوحة: {len(p['positions'])} | دخول اليوم: {p['daily']['entries']} | صافي UTC: {p['daily']['net']:+.2f}",fg=TEXT)
-        for d in p["positions"]:
-            self.position_table.insert("","end",values=(d["ticket"],d["side"],d["volume"],f"{d['price']:.2f}",f"{d['sl']:.2f}",f"{d['tp']:.2f}",f"{d['profit']:+.2f}"),tags=("profit" if d["profit"]>=0 else "loss",))
-        for d in p["exits"]:
-            ts=datetime.datetime.fromtimestamp(d["time"],datetime.timezone.utc).strftime("%m-%d %H:%M") if d["time"] else "—"
-            self.history_table.insert("","end",values=(d["ticket"],ts,d["volume"],f"{d['price']:.2f}",f"{d['profit']:+.2f}"),tags=("profit" if d["profit"]>=0 else "loss",))
-    def view_account(self):
-        x=self.box(self.body,"Connect to MetaTrader 5"); x.pack(fill="both",expand=True)
-        row=tk.Frame(x,bg=PANEL);row.pack(fill="x")
-        c=self.settings.snapshot()
-        for i,(tag,title,color) in enumerate((("DEMO","تجريبي  ·  DEMO",GREEN),("LIVE","حقيقي  ·  LIVE",GOLD))):
-            row.columnconfigure(i,weight=1,uniform="acct")
-            tile=self.box(row);tile.grid(row=0,column=i,sticky="nsew",padx=4)
-            self.label(tile,title,13,color,True).pack(anchor="w")
-            info=c["bookmarks"].get(tag,{})
-            self.label(tile,info.get("login","غير مربوط")+"  "+info.get("server",""),9,MUTED,wraplength=235).pack(anchor="w")
-            self.button(tile,"تعبئة بيانات الحساب",lambda t=tag:self.fill_account(t)).pack(fill="x",pady=4)
-        self.button(x,"تفعيل الحقيقي لهذه الجلسة",self.unlock,"danger").pack(anchor="e",pady=5)
-        self.button(x,"قفل الحقيقي وإيقاف الدخول",self.lock_live).pack(anchor="e")
-        if self.bridge.connected and self.journal.pending_send(self.bridge.account_key()):
-            self.button(x,"مراجعة أمر غير مؤكد",self.review_send,"danger").pack(anchor="e")
-        c=self.settings.snapshot()
-        self.field(x,"MT5 executable path (optional)","path",c["terminal_path"])
-        self.button(x,"Browse terminal…",lambda:self.browse()).pack(anchor="e",pady=(5,0))
-        self.field(x,"Trading login (optional for auto-detect)","login",c["bookmarks"].get(c["last_profile"].split("|")[0],{}).get("login",""))
-        self.field(x,"Trading server (exact name in Exness)","server",c["bookmarks"].get(c["last_profile"].split("|")[0],{}).get("server",""))
-        self.field(x,"Trading password (not saved or sent to Telegram)","password",secret=True)
-        ctl=tk.Frame(x,bg=PANEL); ctl.pack(fill="x",pady=14)
-        self.button(ctl,"Auto-detect",lambda:self.connect(True),"gold").pack(side="left")
-        self.button(ctl,"Connect account",lambda:self.connect(False),"green").pack(side="left",padx=8)
-        self.button(ctl,"Disconnect",self.disconnect,"danger").pack(side="left")
-        self.label(x,"الذهب XAUUSDm فقط. لا تحفظ كلمة مرور التداول. تفعيل الحقيقي ينتهي عند إغلاق البرنامج أو تبديل الحساب.",10,MUTED,justify="left").pack(anchor="w",pady=8)
-    def browse(self):
-        p=filedialog.askopenfilename(filetypes=[("Windows executable","*.exe")]); 
-        if p: self.vars["path"].set(p)
-    def connect(self,auto):
-        path=self.vars["path"].get().strip()
-        login=self.vars["login"].get().strip(); password=self.vars["password"].get(); server=self.vars["server"].get().strip()
-        if not auto and (not login.isdigit() or not server or not password):
-            self.toast("Enter login, server and trading password.",RED); return
-        self.vars["password"].set("")
-        self.cancel_restore=True
-        self.task("ربط الحساب…",lambda:self.attach(None if auto else int(login),"" if auto else password,"" if auto else server,path),self.attached)
-    def attach(self,login,password,server,path,restore=False):
+            f,fl=self.card();fl.addWidget(label(name,"section",True));fl.addWidget(label(mode,"accent"));fl.addWidget(label(desc,"muted",True),1)
+            btn=button("اختيار",lambda k=key:self.select_school(k));self.school_buttons[key]=btn;fl.addWidget(btn)
+            g.addWidget(f,i//3,i%3)
+        l.addWidget(self.scroll(area),1);return w
+    def page_positions(self):
+        w=W.QWidget();l=vl(w,0,10);f,fl=self.card("المراكز المفتوحة للبرنامج","إغلاق المركز يوقف الدخول الآلي؛ لا يدير البرنامج صفقاتك الخارجية.")
+        self.pos_table=table(["رقم المركز","الاتجاه","Lot","الدخول","SL","TP","الربح"]);fl.addWidget(self.pos_table,1)
+        self.controls(fl,[("إغلاق المركز المحدد",self.close_one,"danger"),("تحديث",self.force_poll,"secondary"),("إغلاق طارئ",self.emergency,"danger")]);l.addWidget(f,1)
+        h,hs=self.card("الإغلاقات الأخيرة","عمليات الوسيط، آخر 7 أيام.");self.exit_table=table(["رقم العملية","UTC","Lot","السعر","صافي الإغلاق"]);hs.addWidget(self.exit_table,1);l.addWidget(h,1);return w
+    def field_value(self,e):
+        return e.isChecked() if isinstance(e,W.QCheckBox) else e.text()
+    def register_fields(self,inputs):
+        for k,e in inputs.items():self.bound_fields.append([k,e,self.field_value(e)])
+    def sync_fields(self):
+        for item in self.bound_fields:
+            k,e,previous=item
+            value=self.config.get(k,DEFAULTS.get(k,""))
+            new=bool(value) if isinstance(e,W.QCheckBox) else str(value)
+            if self.field_value(e)==previous and new!=previous:
+                if isinstance(e,W.QCheckBox):e.setChecked(new)
+                else:e.setText(new)
+            item[2]=new
+    def mark_saved(self,inputs):
+        for item in self.bound_fields:
+            if item[0] in inputs and item[1] is inputs[item[0]]:
+                item[2]=self.field_value(item[1])
+    def form(self,title,desc,fields,checks=(),strings=(),save=None,extra=None):
+        w=W.QWidget();l=vl(w,9,10);f,fl=self.card(title,desc);grid=W.QGridLayout();grid.setSpacing(9);inputs={}
+        for i,(title,key) in enumerate(fields):
+            holder=W.QWidget();h=vl(holder,0,4);h.addWidget(label(title,"muted",True));e=edit(self.config.get(key,""));inputs[key]=e;h.addWidget(e);cols=3 if len(fields)>8 else 2;grid.addWidget(holder,i//cols,i%cols)
+        fl.addLayout(grid)
+        for title,key in checks:
+            c=W.QCheckBox(title);c.setChecked(bool(self.config.get(key)));fl.addWidget(c);inputs[key]=c
+        for title,key in strings:
+            fl.addWidget(label(title,"muted"));e=edit(self.config.get(key,""));inputs[key]=e;fl.addWidget(e)
+        self.register_fields(inputs)
+        if extra:extra(fl,inputs)
+        fl.addWidget(button("حفظ الإعدادات",lambda:self.save_form(inputs,[k for _,k in fields],save),"primary"))
+        l.addWidget(f);l.addStretch(1);return self.scroll(w)
+    def page_risk(self):
+        r=self.form("حدود الدخول","القيم 0 تعطل الحدود الاختيارية فقط. حد المخاطرة والخسارة إلزاميان.",RISK,(("السماح بتشغيل Demo من تيليغرام","remote_demo_enabled"),),save="risk")
+        e=self.form("سياسة الإغلاق الذكي","تطبق على المراكز الجديدة؛ أوامر SL/TP لدى الوسيط. الربح المستهدف تقديري.",EXIT,save="exit")
+        def calendar(fl,inputs):
+            fl.addWidget(button("اختيار ملف JSON",lambda:self.pick(inputs["news_file"],"JSON (*.json)")))
+            fl.addWidget(button("فحص تغطية التقويم",lambda:self.verify_calendar(inputs["news_file"].text())))
+        s=self.form("الجلسات والأخبار","التقويم ملف مستورد؛ عند انتهاء تغطيته يُمنع الدخول إذا كان الحظر مفعلاً.",SESSION,(("تفعيل توقيت الجلسة","session_enabled"),("حظر الأخبار","news_enabled")),(("ملف التقويم","news_file"),),"session",calendar)
+        return self.tabbed([("حدود المخاطر",r),("إدارة الخروج",e),("الأخبار والجلسات",s)])
+    def page_analytics(self):
+        st=W.QWidget();sl=vl(st,9);f,fl=self.card("ذاكرة النتائج","نتائج المراكز المؤكدة لهذا الحساب فقط؛ الترتيب بعد 20 صفقة على الأقل.")
+        self.stats_table=table(["الاستراتيجية","العدد","رابحة","نسبة الفوز","الصافي","المتوسط"]);fl.addWidget(self.stats_table,1);fl.addWidget(button("تحديث",self.force_poll));sl.addWidget(f,1)
+        def labextra(fl,inputs):
+            self.backtest_text=label("اختبار تاريخي محلي • 70% / 30% • دون أوامر","muted",True);fl.addWidget(self.backtest_text)
+            fl.addWidget(button("اختبار تاريخي",lambda:self.backtest(inputs),"secondary"))
+            self.paper_text=label("Paper متوقف","muted",True);fl.addWidget(self.paper_text)
+            self.controls(fl,[("بدء Paper",lambda:self.trade_job("بدء Paper",self.controller.start_paper),"primary"),
+              ("إيقاف Paper",lambda:self.submit("إيقاف Paper",self.controller.stop_paper),"secondary"),("إغلاق المحاكاة",lambda:self.submit("إغلاق Paper",lambda:self.controller.stop_paper(True)),"danger")])
+        lab=self.form("مختبر التداول","Paper محاكاة فقط، لا ترسل أوامر إلى الوسيط.",LAB,save="lab",extra=labextra)
+        return self.tabbed([("نتائج التداول",st),("مختبر ومحاكاة",lab)])
+    def page_account(self):
+        a=W.QWidget();al=vl(a,9);f,fl=self.card("ربط حساب "+self.mode,"تتحقق المنصة من النوع الحقيقي عبر MT5، وليس اسم السيرفر.")
+        self.account_detail=label("غير متصل","accent",True);fl.addWidget(self.account_detail)
+        info=self.config["bookmarks"].get(self.mode,{})
+        data=[("مسار terminal64.exe (اختياري)","path",self.config["terminal_path"],False),("رقم الحساب","login",info.get("login",""),False),
+              ("السيرفر الصحيح","server",info.get("server",""),False),("كلمة مرور التداول (لا تُحفظ)","password","",True)]
+        self.account_fields={}
+        for title,k,v,secret in data:
+            fl.addWidget(label(title,"muted"));e=edit(v,secret);self.account_fields[k]=e;fl.addWidget(e)
+        self.controls(fl,[("اختيار MT5",lambda:self.pick(self.account_fields["path"],"MetaTrader (*.exe)"),"secondary"),
+                          ("اكتشاف حساب MT5",lambda:self.connect(True),"primary"),("ربط الحساب",lambda:self.connect(False),"primary"),("فصل",self.disconnect,"danger")])
+        if self.mode=="LIVE":self.controls(fl,[("تفعيل الحقيقي لهذه الجلسة",self.unlock,"danger"),("قفل الحقيقي",self.lock_live,"secondary")])
+        self.controls(fl,[("مراجعة أمر غير مؤكد",self.review_send,"secondary")])
+        al.addWidget(f);al.addStretch(1)
+        svc=W.QWidget();sv=vl(svc,9);sf,sfl=self.card("ربط تيليغرام وOpenRouter","المفاتيح مشفرة باستخدام DPAPI لحساب Windows الحالي. لا تعمل نسخة Railway بالتوازي.")
+        inputs={}
+        for title,k,secret in [("توكن Telegram","telegram_token",True),("معرّف المالك الرقمي","owner_id",False),("مفتاح OpenRouter","openrouter_key",True),("معرّف النموذج","model",False),("النموذج الاحتياطي","fallback_model",False)]:
+            sfl.addWidget(label(title,"muted"));e=edit(self.config[k],secret);inputs[k]=e;sfl.addWidget(e)
+        for title,k in [("تقليل رموز التفكير","ai_low_reasoning"),("طلب JSON Schema صارم","ai_strict_json")]:
+            c=W.QCheckBox(title);c.setChecked(self.config[k]);inputs[k]=c;sfl.addWidget(c)
+        self.controls(sfl,[("حفظ مشفّر",lambda:self.save_services(inputs),"primary"),("تشغيل البوت",lambda:self.submit("تشغيل Telegram",self.telegram.start),"secondary"),("إيقاف البوت",self.stop_telegram,"danger")])
+        self.controls(sfl,[("نموذج تلقائي",lambda:inputs["model"].setText("openrouter/auto"),"secondary"),("نموذج مجاني",lambda:inputs["model"].setText("openrouter/free"),"secondary"),("فحص المفتاح والنموذج",lambda:self.navigate("System"),"secondary")])
+        self.register_fields(inputs);sv.addWidget(sf);sv.addStretch(1)
+        pref=self.form("التشغيل والاستعادة","استعادة الديمو فقط بنفس الحساب؛ الحساب الحقيقي يتطلب تأكيداً جديداً بعد إعادة فتح البرنامج.",[],(("استعادة اتصال MT5 تلقائياً","auto_connect"),("تشغيل تيليغرام مع البرنامج","auto_telegram"),("استئناف الديمو إذا كان مفعلاً عند الإغلاق","restore_demo")),save="prefs")
+        return self.tabbed([("حساب MT5",self.scroll(a)),("الخدمات والذكاء",self.scroll(svc)),("تفضيلات التشغيل",pref)])
+    def page_system(self):
+        d=W.QWidget();dl=vl(d,9);f,fl=self.card("فحص النظام","لا يرسل الفحص أي أمر تداول. اختبار النموذج قد يستهلك الرصيد.")
+        self.diag= W.QPlainTextEdit();self.diag.setReadOnly(True);self.diag.setPlainText("اضغط بدء الفحص.");fl.addWidget(self.diag,1)
+        self.controls(fl,[("فحص شامل",lambda:self.diagnostics(False),"primary"),("اختبار النموذج",lambda:self.diagnostics(True),"secondary"),("فحص المفتاح",self.key_test,"secondary"),("إعادة الربط",lambda:self.navigate("Account"),"secondary")]);dl.addWidget(f,1)
+        a=W.QWidget();al=vl(a,9);af,afl=self.card("سجل القرارات والأحداث","سجل محلي تشخيصي مشترك؛ نتائج التداول والمراكز خاصة بالحساب.")
+        self.log_table=table(["UTC","النوع","التفاصيل"]);self.log_table.horizontalHeader().setSectionResizeMode(0,W.QHeaderView.ResizeToContents);self.log_table.horizontalHeader().setSectionResizeMode(1,W.QHeaderView.ResizeToContents)
+        self.log_table.cellDoubleClicked.connect(lambda r,c:W.QMessageBox.information(self,"تفاصيل الحدث",self.log_table.item(r,2).text()))
+        afl.addWidget(self.log_table,1);afl.addWidget(button("تحديث",self.force_poll));al.addWidget(af,1);return self.tabbed([("تشخيص",d),("سجل الأحداث",a)])
+    def confirm(self,title,message):return W.QMessageBox.question(self,title,message,W.QMessageBox.Yes|W.QMessageBox.No,W.QMessageBox.No)==W.QMessageBox.Yes
+    def pick(self,e,filter):
+        path,_=W.QFileDialog.getOpenFileName(self,"اختر الملف","",filter)
+        if path:e.setText(path)
+    def submit(self,title,job,done=None):
+        if self.busy or self.closing:self.toast("عملية قيد التنفيذ، يرجى الانتظار");return False
+        self.busy=True;self.toast(title+"…");gen=self.generation
+        def run():
+            try:
+                result=job();self.events.put(("done",gen,result,done,self.settings.snapshot()))
+            except Exception as exc:self.events.put(("error",gen,str(exc),None,self.settings.snapshot()))
+        threading.Thread(target=run,daemon=True).start();return True
+    def pump(self):
+        for _ in range(40):
+            try:kind,gen,data,cb,cfg=self.events.get_nowait()
+            except queue.Empty:break
+            if kind=="closed":self.allow_close=True;self.close();return
+            if kind=="poll":
+                self.polling=False
+                if gen!=self.generation:continue
+                self.config=workspace_config(cfg,self.mode)
+                self.status,self.portfolio,self.stats,self.logs,self.paper,self.pending_send,self.active,self.signal,self.reason,chart,frame,ca,pa=data
+                self.portfolio_at=pa
+                if frame==self.frame_name:self.candles=chart;self.chart_at=ca
+                self.render();continue
+            if kind=="poll_error":
+                self.polling=False
+                if gen==self.generation:self.status={};self.portfolio=None;self.candles=[];self.stats=[];self.chart_at=0;self.portfolio_at=0;self.render()
+                continue
+            if kind=="urgent":
+                self.config=workspace_config(cfg,self.mode);self.toast(data);self.force_poll();continue
+            self.busy=False
+            if gen!=self.generation:continue
+            self.raw_config=cfg;self.config=workspace_config(cfg,self.mode)
+            if kind=="error":self.toast(data,True)
+            else:
+                self.toast("تمت العملية")
+                if cb:cb(data)
+            self.render()
+        if self.closing:return
+        # The model's status fields are immutable snapshots/atomic flags. No DB or broker call here.
+        self.active,self.signal=self.controller.status();self.reason=self.controller.state_reason
+        self.update_status()
+    def poll(self):
+        if self.polling or self.closing or self.busy:return
+        self.polling=True;gen=self.generation;mode=self.mode;frame=self.frame_name
+        chart=self.candles;port=self.portfolio;ca=self.chart_at;pa=self.portfolio_at;old=self.status.get("identity")
+        chart_due=self.page=="Overview" and time.monotonic()-ca>=4
+        portfolio_due=time.monotonic()-pa>=5
+        def work():
+            try:
+                cfg=self.settings.snapshot();s={};stats=[];pending=False;p=port;ch=chart;cat=ca;pat=pa
+                try:s=self.bridge.snapshot()
+                except Exception:
+                    if self.controller.status()[0] and not self.bridge.connected:self.controller.wake.set()
+                if not s or s["identity"].split("|")[0]!=mode:
+                    s={};p=None;ch=[];cat=pat=0
+                else:
+                    key=s["identity"] if not s["demo"] else s["login"]
+                    pending=self.journal.pending_send(key)
+                    changed=s["identity"]!=old
+                    if changed or portfolio_due:
+                        try:
+                            with self.bridge.lock:
+                                if self.bridge.snapshot()["identity"]!=s["identity"]:raise BridgeError("تغير الحساب")
+                                p=self.bridge.portfolio();pat=time.monotonic()
+                            for d in self.journal.new_exits(key,p["exits"]):
+                                msg=f"إغلاق {mode} #{d['ticket']} | صافي عملية الإغلاق {d['profit']:+.2f} USD"
+                                self.journal.add("CLOSE",msg);self.controller._alert(msg)
+                        except Exception:p=None
+                    if changed or chart_due:
+                        try:
+                            with self.bridge.lock:
+                                if self.bridge.snapshot()["identity"]!=s["identity"]:raise BridgeError("تغير الحساب")
+                                ch=self.bridge.chart(frame,240);cat=time.monotonic()
+                        except Exception:ch=[]
+                    stats=self.journal.learning_stats(key)
+                    # Verify identity again after multi-call snapshot.
+                    if s["identity"]!=self.bridge.identity or not self.bridge.connected:s={};p=None;ch=[];stats=[];cat=pat=0
+                data=(s,p,stats,self.journal.recent(100),self.controller.paper_status(),pending,*self.controller.status(),self.controller.state_reason,ch,frame,cat,pat)
+                self.events.put(("poll",gen,data,None,cfg))
+            except Exception:self.events.put(("poll_error",gen,None,None,{}))
+        threading.Thread(target=work,daemon=True).start()
+    def force_poll(self):
+        self.chart_at=self.portfolio_at=0
+        if not self.testing:self.poll()
+    def verified(self):return bool(self.status and self.bridge.connected and self.status.get("identity")==self.bridge.identity and self.mode==self.status["identity"].split("|")[0])
+    def ready(self):
+        if not self.verified():self.toast("اربط الحساب المحدد أولاً",True);return False
+        if self.mode=="LIVE" and not self.bridge.permit:self.toast("فعّل الحساب الحقيقي لهذه الجلسة من الحساب والربط",True);return False
+        if self.pending_send:self.toast("أمر غير مؤكد؛ راجع حساب MT5",True);return False
+        return True
+    def update_status(self):
+        verified=self.verified()
+        signature=(verified,self.mode,self.status.get("identity"),self.active,self.reason,self.signal.get("action"),self.signal.get("reason"),
+                   self.bridge.permit,self.bridge.recovery,self.busy,self.pending_send,self.controller.monitor_status)
+        if getattr(self,"last_status_signature",None)==signature:return
+        self.last_status_signature=signature
+        self.conn.setText("● "+("متصل · "+self.status["login"] if verified else "استعادة الاتصال" if self.bridge.recovery else "غير متصل"))
+        self.conn.setStyleSheet("color:"+(GREEN if verified else MUTED));self.side_account.setText(self.status["login"]+"  •  "+self.mode if verified else self.mode+"  •  غير مربوط")
+        self.side_state.setText(self.status["server"] if verified else "اربط حساب MT5")
+        self.engine_footer.setText("● مراقبة نشطة" if self.active else "■ الدخول متوقف")
+        self.engine_footer.setStyleSheet("color:"+(GREEN if self.active else MUTED))
+        self.mode_buttons()
+        if "Overview" in self.page_widgets:
+            eligible=verified and not self.busy and not self.pending_send and (self.mode=="DEMO" or bool(self.bridge.permit))
+            self.start_btn.setEnabled(eligible and not self.active);self.buy.setEnabled(eligible);self.sell.setEnabled(eligible)
+            self.engine.setText(("● نشط" if self.reason=="يراقب السوق" else "◷ في الانتظار") if self.active else "■ متوقف")
+            self.engine.setStyleSheet("color:"+(GREEN if self.active else MUTED))
+            sig=self.signal.get("action","WAIT");self.signal_label.setText({"BUY":"إشارة شراء","SELL":"إشارة بيع","WAIT":"انتظار فرصة"}.get(sig,"انتظار") if self.active else "الدخول متوقف")
+            self.signal_reason.setText(safe_text(self.signal.get("reason",self.reason) if self.active and self.reason=="يراقب السوق" else self.reason,limit=170))
+            self.monitor.setText("إدارة الخروج: "+self.controller.monitor_status)
+    def render(self):
+        self.update_status();self.sync_fields();s=self.status if self.verified() else {};p=self.portfolio if s else None;c=self.config
+        if "Overview" in self.page_widgets:
+            currency=s.get("currency","USD");net=p["daily"]["net"] if p else None
+            vals=[f"{s['balance']:,.2f} {currency}" if s else "—",f"{s['equity']:,.2f} {currency}" if s else "—",f"{net:+.2f} {currency}" if net is not None else "—",str(s["positions"]) if s else "—"]
+            for x,v in zip(self.metrics,vals):x.setText(v)
+            self.metrics[2].setStyleSheet("color:"+(GREEN if net is not None and net>=0 else RED if net is not None else TEXT))
+            if s and s.get("bid") is not None and s.get("ask") is not None:self.quote.setText(f"{s['bid']:.2f} / {s['ask']:.2f}"+(" · قديم" if time.time()-(s.get("quote_time") or 0)>30 else ""))
+            else:self.quote.setText("—")
+            self.chart.data(self.candles if s else [],p["positions"] if p else [],s.get("bid"),s.get("ask"))
+            self.chart_info.setText((f"ATR {atr(self.candles) or 0:.2f} · {fmt_time(self.candles[-1]['time'])} UTC") if self.candles and s else "شموع مغلقة • UTC")
+            name,_,typ=CATALOG.get(c["school"],CATALOG["ICT"]);self.strategy.setText(name)
+            self.ai_status.setText(typ+" • "+(c["model"] if requires_ai(c["school"]) else "لا استهلاك AI"))
+            self.manual_note.setText("تأكيد محلي • "+self.mode)
+        if "Strategies" in self.page_widgets:
+            self.school_label.setText(CATALOG.get(c["school"],CATALOG["ICT"])[0] if s else "اربط الحساب لتعديل الاستراتيجية")
+            for k,b in self.school_buttons.items():b.setText("✓ محددة" if k==c["school"] and s else "اختيار");b.setEnabled(bool(s) and not self.busy)
+        if "Positions" in self.page_widgets:
+            rows(self.pos_table,[(d["ticket"],d["side"],d["volume"],f"{d['price']:.2f}",f"{d['sl']:.2f}",f"{d['tp']:.2f}",f"{d['profit']:+.2f}") for d in (p["positions"] if p else [])])
+            rows(self.exit_table,[(d["ticket"],fmt_time(d["time"]),d["volume"],f"{d['price']:.2f}",f"{d['profit']:+.2f}") for d in (p["exits"] if p else [])])
+        if "Analytics" in self.page_widgets:
+            rows(self.stats_table,[(d["school"],d["count"],d["wins"],f"{100*d['wins']/d['count']:.1f}%",f"{d['net']:+.2f}",f"{d['average']:+.2f}") for d in (self.stats if s else [])])
+            self.paper_text.setText(("Paper نشط" if self.paper.get("active") else "Paper متوقف")+" | "+str(self.paper.get("reason",""))+" | "+str(self.paper.get("count",0))+f" إغلاق | {self.paper.get('net',0):+.2f} USD")
+        if "System" in self.page_widgets:rows(self.log_table,[(fmt_time(t),k,m) for t,k,m in self.logs])
+        if "Account" in self.page_widgets:
+            self.account_detail.setText(s["identity"]+" • "+("إذن التداول متاح" if s["trade_allowed"] else "التداول غير مسموح في MT5") if s else "الحساب غير متصل")
+    def save_chart(self,updates):
+        # Debounced persistence, no blocking on rapid scroll/zoom; bind to confirmed identity.
+        if not self.verified() or self.testing:return
+        if not hasattr(self,"chart_save_timer"):
+            self.chart_save_timer=C.QTimer(self);self.chart_save_timer.setSingleShot(True);self.chart_save_timer.timeout.connect(self.flush_chart)
+        if getattr(self,"chart_binding",None)!=self.status["identity"]:self.chart_updates={}
+        self.chart_binding=self.status["identity"];self.chart_updates={**getattr(self,"chart_updates",{}),**updates}
+        self.chart_save_timer.start(550)
+    def flush_chart(self):
+        if self.busy:
+            self.chart_save_timer.start(500);return
+        updates=getattr(self,"chart_updates",{});identity=getattr(self,"chart_binding","")
+        self.chart_updates={}
+        if not updates or not self.verified() or self.status["identity"]!=identity:return
+        def job():
+            with self.controller.config_lock:
+                if self.bridge.identity==identity and self.bridge.connected:self.settings.save(updates)
+        self.submit("حفظ الرسم",job)
+    def set_frame(self,v):
+        self.frame_name=v;self.chart.frame=v;self.candles=[];self.chart.data([],[],None,None);self.chart_at=0;self.save_chart({"chart_frame":v});self.force_poll()
+    def chart_view(self,count,offset):self.save_chart({"chart_count":count,"chart_offset":offset})
+    def overlay_change(self,v):self.chart.overlay=v;self.chart.update();self.save_chart({"overlay":v})
+    def switch_mode(self,mode):
+        if mode==self.mode:self.mode_buttons();return
+        if self.busy or self.closing:self.mode_buttons();self.toast("انتظر انتهاء العملية");return
+        if self.verified() and not self.confirm("تبديل الحساب","سيتوقف الدخول وإدارة الخروج المحلية للحساب الحالي. تبقى SL/TP لدى الوسيط. هل تريد التبديل؟"):
+            self.mode_buttons();return
+        if self.paper.get("position"):self.mode_buttons();self.toast("أغلق المحاكاة قبل تبديل الحساب",True);return
+        self.cancel_restore=True;self.controller.stop_requested.set()
+        def job():
+            with self.controller.config_lock:
+                self.controller.set_enabled(False)
+                if self.controller.paper_status().get("position"):raise BridgeError("أغلق محاكاة Paper قبل فصل الحساب.")
+                self.controller.stop_paper()
+                with self.controller.execution_lock:self.bridge.disconnect()
+                self.settings.save({"workspace_mode":mode})
+            return mode
+        def done(m):
+            self.generation+=1;self.mode=m;self.last_status_signature=None;self.config=workspace_config(self.raw_config,m);self.frame_name=self.config.get("chart_frame","M5");self.clear_data();self.theme();self.clear_pages();self.navigate("Account")
+            self.toast("اربط حساب "+m+" للتحقق من نوعه")
+        self.submit("تبديل مساحة التداول",job,done);self.mode_buttons()
+    def clear_data(self):
+        self.status={};self.candles=[];self.portfolio=None;self.stats=[];self.paper={};self.pending_send=False
+        self.chart_at=self.portfolio_at=0;self.active=False;self.signal={};self.reason="بانتظار الربط"
+    def attach(self,login,password,server,path,mode,restore=False):
         with self.controller.config_lock:
             if not restore:self.controller.set_enabled(False)
+            if self.controller.paper_status().get("position"):raise BridgeError("أغلق محاكاة Paper قبل تبديل الحساب.")
             self.controller.stop_paper()
             with self.controller.execution_lock,self.bridge.lock:
                 r=self.bridge.connect(login,password,server,path)
                 try:
-                    c=self.settings.snapshot();key=r["identity"]
-                    if restore and key!=c["last_profile"]:raise BridgeError("تغيّر الحساب. اربطه يدوياً.")
-                    self.settings.select(key,not r["demo"])
-                    self.settings.save({"terminal_path":path,"bookmarks":{**c["bookmarks"],key.split("|")[0]:{"login":r["login"],"server":r["server"]}}})
+                    c=self.settings.snapshot();identity=r["identity"]
+                    if identity.split("|")[0]!=mode:raise BridgeError("نوع الحساب في MT5 لا يطابق المساحة المختارة. اختر النوع الصحيح.")
+                    if restore and identity!=c["last_profile"]:raise BridgeError("تغيّر الحساب. اربطه يدوياً.")
+                    self.settings.select(identity,not r["demo"])
+                    self.settings.save({"workspace_mode":mode,"terminal_path":path,"bookmarks":{**c["bookmarks"],mode:{"login":r["login"],"server":r["server"]}}})
                 except Exception:self.bridge.disconnect();raise
-            if restore and not self.cancel_restore and r["demo"] and c["restore_demo"] and c["resume_id"]==key:
+            if restore and not self.cancel_restore and r["demo"] and c["restore_demo"] and c["resume_id"]==identity:
                 try:self.controller.set_enabled(True)
                 except Exception as exc:self.controller.pause(str(exc))
             return r
     def attached(self,r):
-        self.status_data=r;self.portfolio_data=None;self.chart_data=[];self.chart_at=0;self.portfolio_at=0
-        c=self.settings.snapshot();self.chart_frame=c["chart_frame"];self.chart_count=c["chart_count"];self.chart_offset=c["chart_offset"];self.overlay_value=c["overlay"]
-        if self.body is not None and self.body not in self.pages.values():self.body.destroy()
-        for widget in self.pages.values():widget.destroy()
-        self.pages.clear();self.body=None
-        self.page="";self.show("Overview");self.toast("تم الربط · "+self.mode_text(),GREEN)
+        self.generation+=1;self.clear_data();self.status=r;self.frame_name=self.config.get("chart_frame","M5")
+        self.clear_pages();self.toast("تم التحقق من الحساب "+self.mode);self.force_poll()
+    def connect(self,auto):
+        if self.busy:return
+        f=self.account_fields;path=f["path"].text().strip();login=f["login"].text().strip();server=f["server"].text().strip();pw=f["password"].text()
+        if not auto and (not login.isdigit() or not server or not pw):self.toast("أدخل رقم الحساب والسيرفر وكلمة مرور التداول",True);return
+        if self.verified() and not self.confirm("إعادة الربط","سيتم إيقاف الدخول الحالي وإعادة التحقق من الحساب. متابعة؟"):return
+        f["password"].clear();self.cancel_restore=True;mode=self.mode;self.controller.stop_requested.set()
+        self.submit("ربط الحساب",lambda:self.attach(None if auto else int(login),"" if auto else pw,"" if auto else server,path,mode),self.attached)
     def restore(self):
-        if self.closed or self.cancel_restore:return
-        c=self.settings.snapshot()
-        if c["auto_telegram"] and not self.telegram.running and not self.telegram.stop_event.is_set():self.start_telegram()
-        if c["auto_connect"] and c["last_profile"] and not self.bridge.connected:
-            def attempt():
-                try:return self.attach(None,"","",c["terminal_path"],True)
-                except Exception as exc:return str(exc)
-            def done(result):
-                if isinstance(result,dict):self.attached(result)
-                else:
-                    self.toast(result,GOLD)
-                    if "تغيّر الحساب" not in result:self.root.after(15000,self.restore)
-            if self.busy:self.root.after(2000,self.restore)
-            else:self.task("استعادة اتصال MT5…",attempt,done)
+        if self.closing or self.cancel_restore:return
+        cfg=self.config;mode=self.mode
+        def work():
+            if cfg["auto_telegram"] and not self.telegram.running:
+                try:self.telegram.start()
+                except Exception as exc:self.journal.add("WARN",str(exc))
+            if cfg["auto_connect"] and cfg["last_profile"].startswith(mode+"|") and not self.bridge.connected:
+                return self.attach(None,"","",cfg["terminal_path"],mode,True)
+        def done(r):
+            if isinstance(r,dict):self.attached(r)
+            elif r:
+                self.toast(r,True)
+                if "تغيّر الحساب" not in r and "لا يطابق" not in r and not self.cancel_restore:C.QTimer.singleShot(15000,self.restore)
+        def attempt():
+            try:return work()
+            except Exception as exc:return str(exc)
+        if cfg["auto_connect"] or cfg["auto_telegram"]:self.submit("استعادة التشغيل",attempt,done)
     def disconnect(self):
-        self.cancel_restore=True
+        if self.busy:return
+        if not self.confirm("فصل الحساب","إيقاف الدخول وفصل MT5؟ تبقى المراكز لدى الوسيط."):return
+        self.cancel_restore=True;self.controller.stop_requested.set()
         def job():
-            self.controller.set_enabled(False);self.controller.stop_paper();self.bridge.disconnect();self.settings.save({"auto_connect":False})
-        self.task("فصل الحساب…",job,lambda _:self.toast("تم فصل الحساب",GOLD))
-    def fill_account(self,tag):
-        info=self.settings.snapshot()["bookmarks"].get(tag,{})
-        self.vars["login"].set(info.get("login",""));self.vars["server"].set(info.get("server",""));self.vars["password"].set("")
-        self.toast("أدخل بيانات الحساب ثم اضغط ربط. يحدد MT5 النوع الفعلي.",BLUE)
-    def mode_text(self):
-        if not self.bridge.connected:return "غير متصل"
-        return ("حقيقي LIVE" if self.bridge.live else "تجريبي DEMO")+" · "+str(self.bridge.expected_login)
+            with self.controller.config_lock:
+                self.controller.set_enabled(False)
+                if self.controller.paper_status().get("position"):raise BridgeError("أغلق محاكاة Paper قبل فصل الحساب.")
+                self.controller.stop_paper()
+                with self.controller.execution_lock:self.bridge.disconnect()
+                self.settings.save({"auto_connect":False})
+        def done(_):
+            self.generation+=1;self.clear_data();self.clear_pages();self.navigate("Account")
+        self.submit("فصل الحساب",job,done)
+    def unlock(self):
+        if not self.verified() or self.mode!="LIVE":self.toast("اربط حساب LIVE أولاً",True);return
+        identity=self.status["identity"];answer,ok=W.QInputDialog.getText(self,"LIVE • أموال حقيقية","اكتب رقم الحساب لتأكيد التفعيل لهذه الجلسة فقط:\n"+identity)
+        if ok and answer==self.status["login"]:self.submit("تأكيد حقيقي",lambda:self.bridge.authorize_live(identity))
+    def lock_live(self):
+        if not self.verified() or self.mode!="LIVE":return
+        if self.busy:self.toast("انتظر انتهاء العملية");return
+        self.controller.stop_requested.set()
+        def job():
+            self.controller.set_enabled(False)
+            with self.controller.execution_lock,self.bridge.lock:self.bridge.permit=None
+        self.submit("قفل الحقيقي",job)
     def review_send(self):
+        if not self.verified() or not self.pending_send:return
+        if not self.confirm("مراجعة أمر","هل تحققت من MT5 ومن عدم وجود أمر غير مؤكد؟ لن يعاد إرسال الطلب."):return
         key=self.bridge.account_key()
-        if not messagebox.askyesno("تأكيد المراجعة","هل راجعت سجل MT5 والأوامر المفتوحة وتحققت من نتيجة الطلب؟ سيتم رفع قفل الدخول فقط، ولن يُعاد إرسال الطلب."):return
         def job():
-            with self.controller.execution_lock,self.bridge.lock:
+            with self.controller.config_lock,self.controller.execution_lock,self.bridge.lock:
                 self.bridge.snapshot()
                 if self.bridge.account_key()!=key:raise BridgeError("تغير الحساب")
                 self.controller.set_enabled(False);self.journal.clear_send(key);self.journal.add("INFO","تم تأكيد مراجعة الأمر محلياً")
-        self.task("رفع القفل…",job,lambda _:self.show("Account"))
-    def lock_live(self):
-        if not self.bridge.live:return
-        self.controller.set_enabled(False)
-        with self.bridge.lock:self.bridge.permit=None
-        self.toast("تم قفل الحقيقي. راقب أي مراكز متبقية في MT5.",GOLD)
-    def unlock(self):
-        if not self.bridge.connected or not self.bridge.live:self.toast("اربط حساباً حقيقياً أولاً",GOLD);return
-        key=self.bridge.identity
-        answer=simpledialog.askstring("LIVE","التنفيذ بأموال حقيقية. اكتب رقم الحساب لتأكيد التفعيل لهذه الجلسة فقط.\n"+key,parent=self.root)
-        if answer!=str(self.bridge.expected_login):self.toast("لم يتم التفعيل",GOLD);return
-        self.task("التحقق…",lambda:self.bridge.authorize_live(key),lambda _:self.toast("تم تفعيل الحقيقي لهذه الجلسة فقط",RED))
-    def ready(self):
-        if self.busy or not self.bridge.connected:self.toast("انتظر اكتمال الربط",GOLD);return False
-        if self.bridge.live and self.bridge.permit!=self.bridge.identity:
-            self.show("Account");self.toast("فعّل الحقيقي لهذه الجلسة أولاً",RED);return False
-        return True
-    def toggle_run(self):
-        if self.controller.status()[0]:self.stop_trading()
-        else:self.start_trading()
-    def persist_chart(self):
-        if self.testing or self.settings.warning:return
-        self.overlay_value=self.overlay.get()
-        data=dict(chart_frame=self.chart_frame,chart_count=self.chart_count,chart_offset=self.chart_offset,overlay=self.overlay_value)
+        self.submit("رفع القفل",job)
+    def trade_job(self,title,job,done=None):
+        if not self.ready() or self.busy:return False
+        identity=self.status["identity"]
+        def checked():
+            if self.bridge.snapshot()["identity"]!=identity:raise BridgeError("تغير الحساب")
+            return job()
+        return self.submit(title,checked,done)
+    def start(self):
+        if not self.ready() or self.busy:return
+        if self.mode=="LIVE" and not self.confirm("LIVE","تشغيل الدخول الآلي بأموال حقيقية على الحساب "+self.status["login"]+"؟"):return
+        with self.controller.lock:expected=self.controller.generation
+        self.trade_job("تشغيل المحرك",lambda:self.controller.set_enabled(True,expected_generation=expected))
+    def stop(self):
+        self.cancel_restore=True;self.stop_epoch+=1;self.controller.stop_requested.set()
+        # Invalidate even a start that is waiting on MT5, without waiting on DB in the GUI.
+        with self.controller.lock:self.controller.generation+=1
+        self.toast("تم طلب إيقاف الدخول. قد يكتمل الأمر الجاري.")
+        def run():
+            try:self.controller.set_enabled(False);msg="تم إيقاف الدخول؛ مراقبة الخروج مستمرة"
+            except Exception as exc:msg=str(exc)
+            self.events.put(("urgent",self.generation,msg,None,self.settings.snapshot()))
+        threading.Thread(target=run,daemon=True).start()
+    def select_school(self,key,start=False):
+        if not self.verified() or self.busy:self.toast("اربط الحساب أولاً",True);return
+        if start and not self.ready():return
+        if start and self.mode=="LIVE" and not self.confirm("LIVE","تشغيل Smart Auto بأموال حقيقية؟"):return
+        identity=self.status["identity"];epoch=self.stop_epoch
+        def work():
+            if self.bridge.snapshot()["identity"]!=identity:raise BridgeError("تغير الحساب")
+            self.controller.apply_settings({"school":key})
+            if start and not self.controller.status()[0]:
+                with self.controller.lock:expected=self.controller.generation
+                if epoch==self.stop_epoch:self.controller.set_enabled(True,expected_generation=expected)
+        self.submit("حفظ الاستراتيجية",work)
+    def manual(self,action):
+        if not self.ready() or self.busy:return
         try:
-            lot=float(self.manual_lot.get().replace(",","."))
-            if math.isfinite(lot) and lot>=0:data["manual_lot"]=lot
-        except ValueError:pass
-        c=self.settings.snapshot()
-        if any(c[k]!=v for k,v in data.items()):self.settings.save(data)
-    def view_preferences(self):
-        c=self.settings.snapshot();x=self.box(self.body,"عند فتح البرنامج");x.pack(fill="x")
-        for label,k in (("استعادة الاتصال بنفس حساب MT5","auto_connect"),("تشغيل تيليغرام تلقائياً","auto_telegram"),("استئناف الديمو فقط إذا كان مفعلاً قبل الإغلاق","restore_demo")):self.check(x,label,k,c)
-        self.label(x,"الحقيقي يتطلب تفعيلًا محلياً عند كل فتح. الإيقاف اليدوي يلغي استئناف الديمو. لاستعادة الديمو فعّل استعادة الاتصال أيضاً.",10,MUTED,wraplength=580).pack(pady=10)
-        def save():
-            data={k:self.vars[k].get() for k in ("auto_connect","auto_telegram","restore_demo")}
-            if data["restore_demo"]:data["auto_connect"]=True;self.vars["auto_connect"].set(True)
-            data["resume_id"]=self.controller.bound if data["restore_demo"] and self.controller.status()[0] and not self.bridge.live else ""
-            self.settings.save(data);self.toast("تم حفظ تفضيلات التشغيل",GREEN)
-        self.button(x,"حفظ التفضيلات",save,"gold").pack(anchor="e")
-    def view_stats(self):
-        x=self.box(self.body,"نتائج المراكز المغلقة · الحساب المتصل");x.pack(fill="x")
-        self.stats_table=self.table(x,[("school","الطريقة",125),("count","العدد",65),("wins","رابحة",65),("percent","نسبة الفوز",85),("net","الصافي USD",100),("average","المتوسط",86)],9)
-        self.stats_note=self.label(x,"",10,MUTED);self.stats_note.pack(anchor="e")
-        self.button(x,"تحديث النتائج",self.update_stats).pack(anchor="w");self.update_stats()
-    def update_stats(self):
-        rows=self.journal.learning_stats(self.bridge.account_key()) if self.bridge.connected else []
-        if getattr(self,"stats_signature",None)==(self.stats_table,rows):return
-        self.stats_signature=(self.stats_table,rows)
-        self.stats_table.delete(*self.stats_table.get_children())
-        for r in rows:self.stats_table.insert("","end",values=(r["school"],r["count"],r["wins"],f"{100*r['wins']/r['count']:.1f}%",f"{r['net']:+.2f}",f"{r['average']:+.2f}"))
-        self.stats_note.config(text="تشمل فقط المراكز المرتبطة بسجل البرنامج." if rows else "لا توجد نتائج مؤكدة لهذا الحساب بعد")
-    def view_services(self):
-        x=self.box(self.body,"Secure service configuration"); x.pack(fill="both",expand=True); c=self.settings.snapshot()
-        self.field(x,"Telegram bot token","telegram_token",c["telegram_token"],True)
-        self.field(x,"Telegram owner numeric ID","owner_id",c["owner_id"])
-        self.field(x,"OpenRouter API key","openrouter_key",c["openrouter_key"],True)
-        self.field(x,"OpenRouter model ID","model",c["model"])
-        self.field(x,"نموذج احتياطي اختياري (قد يستهلك الرصيد)","fallback_model",c.get("fallback_model",""))
-        self.check(x,"تقليل رموز التفكير (يمكن إلغاؤه حسب النموذج)","ai_low_reasoning",c)
-        self.check(x,"طلب JSON Schema صارم","ai_strict_json",c)
-        ctl=tk.Frame(x,bg=PANEL); ctl.pack(fill="x",pady=16)
-        self.button(ctl,"Save encrypted settings",self.save_services,"gold").pack(side="left")
-        self.button(ctl,"Start Telegram",self.start_telegram,"green").pack(side="left",padx=6)
-        self.button(ctl,"Stop Telegram",self.stop_telegram,"danger").pack(side="left")
-        quick=tk.Frame(x,bg=PANEL);quick.pack(fill="x")
-        self.button(quick,"مجاني",lambda:self.vars["model"].set("openrouter/free")).pack(side="left")
-        self.button(quick,"تلقائي",lambda:self.vars["model"].set("openrouter/auto")).pack(side="left",padx=5)
-        self.button(quick,"تشخيص الخدمات",lambda:self.show("Diagnostics")).pack(side="right")
-        self.label(x,"مفاتيح الربط محفوظة بتشفير ويندوز. لا تشغّل نسخة Railway مع هذه النسخة. اختبارات AI قد تستهلك الرصيد.",10,MUTED,justify="left",wraplength=640).pack(anchor="w",pady=8)
-    def save_services(self):
-        updates={k:self.vars[k].get().strip() for k in ("telegram_token","owner_id","openrouter_key","model","fallback_model")}
-        updates.update({k:self.vars[k].get() for k in ("ai_low_reasoning","ai_strict_json")})
-        if updates["owner_id"] and (not updates["owner_id"].isdigit() or int(updates["owner_id"])<=0):
-            self.toast("Owner ID must be numeric.",RED); return
-        if any(v and ("/" not in v or v.startswith("sk-") or len(v)>150 or any(ch.isspace() for ch in v)) for v in (updates["model"],updates["fallback_model"])):self.toast("تحقق من معرّف النموذج ولا تضع المفتاح هنا",RED);return
-        if not updates["model"]: self.toast("Enter a model ID.",RED); return
+            lot=num(self.lot.text())
+            if not math.isfinite(lot) or lot<0:raise ValueError()
+        except ValueError:self.toast("قيمة Lot غير صالحة",True);return
+        if not self.confirm(self.mode+" • "+action,"إرسال أمر "+action+" على الحساب "+self.status["login"]+"؟\nسيتم إيقاف الدخول الآلي لهذا الأمر؛ حدود المخاطر تبقى فعالة."):return
+        def job():
+            self.settings.save({"manual_lot":lot});return self.controller.manual_trade(action,lot)
+        self.trade_job("إرسال أمر",job,lambda r:self.toast("تم التنفيذ #"+str(r["order"])))
+    def close_one(self):
+        if not self.ready():return
+        r=self.pos_table.currentRow()
+        if r<0:return
+        ticket=int(self.pos_table.item(r,0).text())
+        if self.confirm(self.mode,"إغلاق المركز "+str(ticket)+" وإيقاف الدخول؟"):self.trade_job("إغلاق المركز",lambda:self.controller.close_one(ticket))
+    def emergency(self):
+        if not self.ready():return
+        if not self.confirm(self.mode,"إيقاف الدخول وإغلاق مراكز البرنامج فقط؟"):return
+        self.controller.stop_requested.set();identity=self.status["identity"]
+        def run():
+            try:
+                if self.bridge.snapshot()["identity"]!=identity:raise BridgeError("تغير الحساب")
+                msg="نتائج الإغلاق: "+str(self.controller.emergency(expected_identity=identity))+" — تحقق من MT5"
+            except Exception as exc:msg=str(exc)
+            self.events.put(("urgent",self.generation,msg,None,self.settings.snapshot()))
+        threading.Thread(target=run,daemon=True).start()
+    def save_form(self,inputs,numeric,kind):
+        if kind!="prefs" and not self.verified():self.toast("اربط الحساب المحدد قبل حفظ إعداداته",True);return
+        try:
+            data={}
+            for k,e in inputs.items():
+                if k in numeric:
+                    v=num(e.text())
+                    if not math.isfinite(v) or v<0 or (k in INTS and v!=int(v)):raise ValueError("قيمة غير صالحة: "+k)
+                    data[k]=int(v) if k in INTS else v
+                else:data[k]=e.isChecked() if isinstance(e,W.QCheckBox) else e.text().strip()
+            cfg={**self.config,**data}
+            if kind in ("risk","exit","session"):
+                if kind!="risk" and not (cfg["risk_budget"] and cfg["max_daily_loss"]):cfg.update(risk_budget=1,max_daily_loss=1)
+                if not risk_config_valid(cfg):raise ValueError("تحقق من حدود المخاطر والأرقام ومسافة الوقف.")
+            if kind=="lab" and not 1<=data["days"]<=14:raise ValueError("اختر 1–14 يوماً")
+        except (ValueError,TypeError,OverflowError) as exc:self.toast(str(exc),True);return
+        changed={k:v for k,v in data.items() if v!=self.config.get(k)}
+        identity=self.status.get("identity")
+        def job():
+            if kind=="prefs":
+                if not identity and not self.config["last_profile"].startswith(self.mode+"|"):
+                    data.pop("restore_demo",None);self.settings.save(data);return
+                if data["restore_demo"]:
+                    if not identity and not self.config["last_profile"].startswith("DEMO|"):raise BridgeError("اربط Demo لتفعيل الاستئناف")
+                    if self.mode=="LIVE":raise BridgeError("استئناف الدخول التلقائي خاص بالديمو")
+                    data["auto_connect"]=True
+                data["resume_id"]=self.controller.bound if data["restore_demo"] and self.controller.status()[0] and not self.bridge.live else ""
+                self.settings.save(data);return
+            if self.bridge.snapshot()["identity"]!=identity:raise BridgeError("تغير الحساب")
+            if data.get("news_enabled"):read_calendar(data["news_file"])
+            self.controller.apply_settings(changed)
+        def done(_):
+            self.mark_saved(inputs);self.toast("تم الحفظ · حالة المحرك لم تتغير")
+        self.submit("حفظ الإعدادات",job,done)
+    def save_services(self,inputs):
+        data={k:e.isChecked() if isinstance(e,W.QCheckBox) else e.text().strip() for k,e in inputs.items()}
+        if data["owner_id"] and (not data["owner_id"].isdigit() or int(data["owner_id"])<=0):self.toast("معرّف المالك غير صالح",True);return
+        if not data["model"] or any(v and ("/" not in v or v.startswith("sk-") or len(v)>150 or any(ch.isspace() for ch in v)) for v in (data["model"],data["fallback_model"])):self.toast("معرّف النموذج غير صالح",True);return
+        if not self.verified():
+            if any(k in LOCAL and v!=self.config.get(k) for k,v in data.items()):self.toast("اربط الحساب لحفظ إعدادات النموذج الخاصة به",True);return
+            data={k:v for k,v in data.items() if k not in LOCAL}
         def job():
             old=self.settings.snapshot()
-            if any(old[k]!=updates[k] for k in ("openrouter_key","model","telegram_token","owner_id")):
-                self.controller.set_enabled(False)
-            if any(old[k]!=updates[k] for k in ("telegram_token","owner_id")):
-                self.telegram.stop()
-            self.controller.configure(updates)
-        self.task("Saving…",job,lambda _:self.toast("تم تشفير الإعدادات وحفظها",GREEN))
+            if any(old[k]!=data.get(k,old[k]) for k in ("telegram_token","owner_id")):self.telegram.stop()
+            self.controller.apply_settings(data)
+        self.submit("حفظ مشفّر",job,lambda _:self.mark_saved(inputs))
     def stop_telegram(self):
-        self.telegram.stop();self.settings.save({"auto_telegram":False})
-    def start_telegram(self):
-        try: self.telegram.start(); self.toast("Telegram connecting…",GOLD)
-        except Exception as exc: self.toast(str(exc),RED)
-    def view_risk_strategy(self):
-        x=self.box(self.body,"Demo risk controls"); x.pack(fill="both",expand=True); c=self.settings.snapshot()
-        fields=tk.Frame(x,bg=PANEL);fields.pack(fill="x")
-        labels=[("Risk per trade (USD)","risk_budget"),("Daily loss limit (USD)","max_daily_loss"),("Daily profit limit (0 = off)","daily_profit_limit"),("Maximum lot","max_lot"),("Maximum spread (price units)","max_spread"),("Analysis interval (seconds)","interval"),("حد مرات الدخول يومياً (0 = إلغاء)","max_daily_trades"),("فترة التهدئة (ثانية)","cooldown_seconds"),("حد الخسائر المتتالية","max_loss_streak"),("حد تراجع الصافي اليومي USD","max_drawdown_usd"),("أقصى انحراف نقاط","max_deviation_points"),("حد طلبات AI اليومية (0 = إلغاء)","max_daily_ai_calls")]
-        for i,(l,k) in enumerate(labels):
-            fields.grid_columnconfigure(i%2,weight=1,uniform="field")
-            f=tk.Frame(fields,bg=PANEL,padx=5);f.grid(row=i//2,column=i%2,sticky="ew")
-            self.field(f,l,k,c[k])
-        self.vars["remote_demo_enabled"]=tk.BooleanVar(value=bool(c.get("remote_demo_enabled")))
-        tk.Checkbutton(x,text="السماح بتشغيل Demo من تيليغرام (اختياري)",variable=self.vars["remote_demo_enabled"],bg=PANEL,fg=TEXT,selectcolor=CARD,activebackground=PANEL,activeforeground=TEXT).pack(anchor="w",pady=(5,0))
-        self.button(x,"Save risk settings",self.save_risk,"gold").pack(anchor="w",pady=8)
-        self.label(x,"صافي اليوم خاص بالبرنامج وفق UTC. حد الخسارة يمنع الدخول ولا يضمن سعر الإغلاق.",10,MUTED,justify="left",wraplength=650).pack(anchor="w")
-    def save_risk(self):
+        def work():self.telegram.stop();self.settings.save({"auto_telegram":False})
+        self.submit("إيقاف Telegram",work)
+    def backtest(self,inputs):
+        if not self.verified():self.toast("اربط الحساب أولاً",True);return
         try:
-            keys=("risk_budget","max_daily_loss","daily_profit_limit","max_lot","max_spread","interval","max_daily_trades","cooldown_seconds","max_loss_streak","max_drawdown_usd","max_deviation_points","max_daily_ai_calls")
-            data={k:float(self.vars[k].get().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫","01234567890123456789.")).replace(",",".")) for k in keys}
-            for k in set(keys)&INT_FIELDS:
-                if int(data[k])!=data[k]:raise ValueError()
-                data[k]=int(data[k])
-            data["remote_demo_enabled"]=self.vars["remote_demo_enabled"].get()
-            if not risk_config_valid({**self.settings.snapshot(),**data}):raise ValueError()
-        except (ValueError,OverflowError):self.toast("أدخل حدود مخاطر صحيحة وموجبة. حد الربح والدخول يمكن أن يكونا صفراً.",RED);return
-        self.task("حفظ المخاطر…",lambda:self.controller.configure(data),lambda _:self.toast("تم الحفظ. التداول متوقف حتى تشغيله مجدداً.",GREEN))
-    def check(self,parent,label,key,c):
-        self.vars[key]=tk.BooleanVar(value=bool(c.get(key)))
-        tk.Checkbutton(parent,text=label,variable=self.vars[key],bg=PANEL,fg=TEXT,selectcolor=CARD,activebackground=PANEL,activeforeground=TEXT).pack(anchor="w",pady=4)
-    def numeric(self,keys):
-        result={}
-        for k in keys:
-            v=float(self.vars[k].get().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫","01234567890123456789.")).replace(",","."))
-            if not math.isfinite(v) or v<0 or (k in INT_FIELDS and v!=int(v)):raise ValueError("قيمة غير صالحة: "+k)
-            result[k]=int(v) if k in INT_FIELDS else v
-        return result
-    def save_options(self,keys,checks=(),strings=()):
-        try:
-            data=self.numeric(keys);data.update({k:self.vars[k].get() for k in (*checks,*strings)})
-            merged={**self.settings.snapshot(),**data}
-            if not merged["risk_budget"] or not merged["max_daily_loss"]:merged.update(risk_budget=1,max_daily_loss=1)
-            if not risk_config_valid(merged):raise ValueError("تحقق من الإعدادات ومسافة الوقف المتحرك عند تفعيله.")
-            if "days" in data and not (1<=data["days"]<=14 and int(data["days"])==data["days"]):raise ValueError("عدد الأيام من 1 إلى 14")
-            if data.get("news_enabled"):read_calendar(data["news_file"])
-        except (ValueError,TypeError,KeyError,OSError) as exc:self.toast(str(exc),RED);return
-        self.task("حفظ الإعدادات…",lambda:self.controller.configure(data),lambda _:self.toast("تم الحفظ؛ أعد تشغيل الدخول عند الحاجة.",GREEN))
-    def view_exit(self):
-        x=self.box(self.body,"إدارة خروج سريعة ومستقلة عن AI");x.pack(fill="x");c=self.settings.snapshot()
-        for label,key in EXIT_LABELS:self.field(x,label,key,c[key])
-        self.label(x,"0 يعطّل الخاصية. تُجمّد السياسة عند الدخول؛ SL/TP عند الوسيط. الربح الصافي تقديري ولا يضمن الإغلاق بهذا السعر.",10,MUTED,wraplength=650,justify="left").pack(anchor="w",pady=12)
-        self.button(x,"حفظ سياسة الخروج",lambda:self.save_options([k for _,k in EXIT_LABELS]),"gold").pack(anchor="w")
-    def view_calendar(self):
-        c=self.settings.snapshot();x=self.box(self.body,"مرشح دخول USD · UTC");x.pack(fill="x")
-        self.check(x,"تفعيل نافذة التداول UTC","session_enabled",c)
-        for label,k in (("بداية الساعة UTC","session_start_utc"),("نهاية الساعة UTC","session_end_utc"),("منع الدخول قبل الخبر بالدقائق","news_before_min"),("بعد الخبر بالدقائق","news_after_min")):self.field(x,label,k,c[k])
-        self.check(x,"تفعيل حظر أخبار USD عالية الأثر","news_enabled",c)
-        self.field(x,"مسار التقويم JSON المستورد","news_file",c["news_file"])
-        self.button(x,"اختيار ملف JSON",lambda:self.vars["news_file"].set(filedialog.askopenfilename(filetypes=[("JSON","*.json")]) or self.vars["news_file"].get())).pack(anchor="w",pady=5)
-        def inspect():
-            try:
-                cal=read_calendar(self.vars["news_file"].get());self.toast(f"{cal['source']} | {len(cal['events'])} أحداث | "+datetime.datetime.fromtimestamp(cal["end"],datetime.timezone.utc).isoformat(),GREEN)
-            except Exception as exc:self.toast(str(exc),RED)
-        self.button(x,"فحص التغطية",inspect).pack(anchor="w")
-        self.button(x,"حفظ التقويم والجلسة",lambda:self.save_options(("session_start_utc","session_end_utc","news_before_min","news_after_min"),("session_enabled","news_enabled"),("news_file",)),"gold").pack(anchor="w",pady=8)
-        self.label(x,"التقويم ملف مستورد وليس بثاً حياً. يلزم source و valid_from_utc و valid_to_utc و events؛ كل حدث utc، currency، importance، title. لا دخول عند انتهاء التغطية.",10,MUTED,wraplength=650,justify="left").pack(anchor="w")
-    def view_lab(self):
-        x=self.box(self.body,"مختبر استراتيجيات · بدون أوامر");x.pack(fill="x");c=self.settings.snapshot()
-        self.field(x,"عدد الأيام التاريخية","days",c["days"]);self.field(x,"السبريد الأدنى للمحاكاة (سعر)","spread",c["spread"]);self.field(x,"الانزلاق الافتراضي لكل طرف (سعر)","slippage",c["slippage"])
-        self.field(x,"تكلفة الصفقة الكاملة في المحاكاة USD","paper_fee_usd",c["paper_fee_usd"])
-        self.button(x,"حفظ إعدادات المحاكاة",lambda:self.save_options(("paper_fee_usd","days","spread","slippage")),"gold").pack(anchor="w",pady=5)
-        self.button(x,"اختبار تاريخي للاستراتيجية الحالية",self.run_backtest,"gold").pack(anchor="w",pady=5)
-        self.lab_result=self.label(x,"M1 OHLC فقط · فصل زمني 70/30 · لا AI ولا ترتيب تكتات حقيقي",10,MUTED,wraplength=650,justify="left");self.lab_result.pack(anchor="w")
-        sim=self.box(self.body,"Paper · أسعار مباشرة ومحاكاة");sim.pack(fill="x",pady=10)
-        self.paper_label=self.label(sim,"—",11,TEXT,wraplength=650,justify="left");self.paper_label.pack(anchor="w")
-        ctl=tk.Frame(sim,bg=PANEL);ctl.pack(fill="x",pady=5)
-        self.button(ctl,"بدء Paper",lambda:self.task("Paper…",self.controller.start_paper),"green").pack(side="left")
-        self.button(ctl,"إيقاف دخول Paper",lambda:self.task("Paper…",self.controller.stop_paper)).pack(side="left",padx=5)
-        self.button(ctl,"إغلاق المحاكاة",lambda:self.task("Paper…",lambda:self.controller.stop_paper(True)),"danger").pack(side="left")
-        learn=self.box(self.body,"ذاكرة النتائج المؤكدة · 20 صفقة على الأقل للترتيب");learn.pack(fill="x")
-        self.learn_label=self.label(learn,"—",10,MUTED,wraplength=650,justify="left");self.learn_label.pack(anchor="w")
-        self.update_lab()
-    def update_lab(self):
-        p=self.controller.paper_status();self.paper_label.config(text=f"{'نشط' if p['active'] else 'متوقف'} | {p['reason']} | إغلاقات {p['count']} | صافي محاكاة {p['net']:+.2f}")
-        account=self.bridge.account_key() if self.bridge.connected else None;stats=self.journal.learning_stats(account) if account else []
-        self.learn_label.config(text="\n".join(f"{r['school']}: {r['count']} صفقة | {r['wins']} ربح | {r['net']:+.2f} USD | {'مؤهل' if r['count']>=20 else 'بيانات غير كافية'}" for r in stats) or "بانتظار صفقات مغلقة مرتبطة بهذا الحساب.")
-    def run_backtest(self):
-        try:
-            data=self.numeric(("days","spread","slippage","paper_fee_usd"));days=int(data["days"])
-            if not 1<=days<=14 or days!=data["days"]:raise ValueError("اختر 1–14 يوماً")
-        except ValueError as exc:self.toast(str(exc),RED);return
-        c=self.settings.snapshot();c["paper_fee_usd"]=data["paper_fee_usd"]
-        def job():return backtest(self.bridge.historical(days),c,self.bridge.contract(),c["school"],data["spread"],data["slippage"])
+            d={k:num(e.text()) for k,e in inputs.items()};days=int(d["days"])
+            if not 1<=days<=14 or days!=d["days"] or any(not math.isfinite(v) or v<0 for v in d.values()):raise ValueError()
+        except (ValueError,OverflowError):self.toast("قيم الاختبار غير صالحة",True);return
+        cfg={**self.config,"paper_fee_usd":d["paper_fee_usd"]}
+        def job():return backtest(self.bridge.historical(days),cfg,self.bridge.contract(),cfg["school"],d["spread"],d["slippage"])
         def done(r):
-            if self.page!="Lab":return
-            self.lab_result.config(text=f"{r['school']} | {r['bars']} M1\n"+ "\n".join(f"{label}: {r[k]['trades']} صفقة، {r[k]['wins']} ربح، صافي {r[k]['net']:+.2f} USD، تراجع {r[k]['drawdown']:.2f}" for label,k in (("70% الأولى","train"),("30% الأخيرة","forward")))+"\n"+r["method"])
-        self.task("اختبار تاريخي…",job,done)
-    def view_diagnostics(self):
-        x=self.box(self.body,"Full system diagnostics"); x.pack(fill="both",expand=True)
-        self.label(x,"يتحقق من الاتصال والأسعار والسجل والخدمات دون فتح صفقات.",10,MUTED,wraplength=630,justify="left").pack(anchor="w")
-        self.diag=tk.Text(x,bg=CARD,fg=TEXT,font=("Consolas",11),bd=0,wrap="word",height=14,padx=12,pady=12); self.diag.pack(fill="both",expand=True,pady=10); self.diag.insert("end","اضغط بدء الفحص لعرض النتيجة."); self.diag.configure(state="disabled")
-        ctl=tk.Frame(x,bg=PANEL); ctl.pack(fill="x")
-        self.button(ctl,"Run diagnostics",self.diagnostics,"gold").pack(side="left")
-        self.button(ctl,"اختبار النموذج",self.test_model,"normal").pack(side="left",padx=6)
-        self.button(ctl,"Reconnect MT5",lambda:self.task("Reconnecting…",self.reconnect,self.attached),"green").pack(side="left",padx=6)
-    def reconnect(self):
-        self.controller.set_enabled(False)
-        return self.attach(None,"","",self.settings.snapshot()["terminal_path"])
-    def test_model(self):
-        if messagebox.askyesno("OpenRouter","اختبار قصير للنموذج، قد يستهلك الرصيد. لا يفتح صفقات. متابعة؟"):
-            self.diagnostics(check_model=True)
-    def diagnostics(self,check_model=False):
+            self.backtest_text.setText(r["school"]+" | "+str(r["bars"])+" M1\n"+"\n".join(f"{n}: {r[k]['trades']} صفقة | {r[k]['wins']} رابحة | {r[k]['net']:+.2f} USD | تراجع {r[k]['drawdown']:.2f}" for n,k in (("70% الأولى","train"),("30% الأخيرة","forward")))+"\n"+r["method"])
+        self.submit("اختبار تاريخي",job,done)
+    def verify_calendar(self,path):
+        self.submit("فحص التقويم",lambda:read_calendar(path),lambda r:self.toast(f"{r['source']} | {len(r['events'])} حدث | {fmt_time(r['end'])} UTC"))
+    def key_test(self):
+        self.submit("فحص OpenRouter",lambda:self.ai.key_status(self.settings.snapshot()),lambda r:self.diag.setPlainText(key_summary(r)))
+    def diagnostics(self,model):
+        if model and not self.confirm("OpenRouter","اختبار قصير قد يستهلك الرصيد؛ لا يفتح صفقات. متابعة؟"):return
         def work():
-            c=self.settings.snapshot()
-            def tg_check():
-                if not c["telegram_token"]: raise ValueError("توكن تيليغرام غير مضبوط")
-                try: result=request_json("https://api.telegram.org/bot"+c["telegram_token"]+"/getMe",timeout=10)
-                except Exception as exc: raise ValueError("Telegram request failed: "+str(getattr(exc,"code",type(exc).__name__))) from None
-                if not result.get("ok") or not result.get("result",{}).get("is_bot"): raise ValueError("Token rejected")
-                return "Token accepted; polling: "+self.telegram.state
-            return system_report(self.controller,check_model=check_model,telegram_check=tg_check)
-        def complete(rows):
-            if self.page!="Diagnostics": return
-            self.diag.configure(state="normal"); self.diag.delete("1.0","end")
-            self.diag.insert("end",report_text(rows))
-            self.diag.configure(state="disabled")
-            failures=sum(state=="FAIL" for _,state,_ in rows)
-            self.toast(f"اكتمل الفحص؛ أخطاء: {failures}. لم يُرسل أمر تداول.",RED if failures else GREEN)
-        self.task("Checking system…",work,complete)
-    def view_activity(self):
-        x=self.box(self.body,"Local event journal"); x.pack(fill="both",expand=True)
-        self.log_table=self.table(x,[("ts","الوقت",130),("level","النوع",90),("msg","الحدث",450)],8)
-        self.log=tk.Text(x,bg=CARD,fg=TEXT,font=("Segoe UI",11),bd=0,wrap="word",height=6,padx=12,pady=10); self.log.pack(fill="x")
-        self.log_table.bind("<<TreeviewSelect>>",self.log_detail);self.log_signature=None
-        self.log.configure(state="disabled")
-        self.button(x,"Refresh",self.update_activity).pack(anchor="e",pady=(10,0)); self.update_activity()
-    def update_activity(self):
-        if self.page!="Activity":return
-        data=self.journal.recent(100)
-        if data==self.log_signature:return
-        self.log_signature=data;self.log_table.delete(*self.log_table.get_children())
-        for i,(ts,level,msg) in enumerate(data):
-            self.log_table.insert("","end",iid=str(i),values=(datetime.datetime.fromtimestamp(ts).strftime("%m-%d %H:%M:%S"),level,msg[:75]))
-    def log_detail(self,event=None):
-        sel=self.log_table.selection()
-        if not sel:return
-        ts,level,msg=self.log_signature[int(sel[0])]
-        self.log.configure(state="normal");self.log.delete("1.0","end");self.log.insert("end",msg);self.log.configure(state="disabled")
-    def task(self,title,job,done=None):
-        if self.busy: self.toast("هناك عملية قيد التنفيذ، انتظر قليلاً.",GOLD); return
-        self.busy=True; self.toast(title,GOLD)
-        def run():
-            try: self.events.put(("done",job(),done))
-            except Exception as exc: self.events.put(("error",str(exc),None))
-        threading.Thread(target=run,daemon=True).start()
-    def pump(self):
-        if self.closed:return
-        try:
-            while True:
-                kind,data,cb=self.events.get_nowait()
-                if kind=="snapshot":
-                    self.pending=False
-                    self.status_data,chart,self.portfolio_data,frame,chart_at,self.portfolio_at=data
-                    if self.status_data.get("identity")!=self.bridge.identity or not self.bridge.connected:
-                        self.status_data={};self.portfolio_data=None;self.chart_data=[];self.chart_at=0;self.portfolio_at=0
-                    elif frame==self.chart_frame:self.chart_data=chart;self.chart_at=chart_at
-                    self.update_view()
-                elif kind=="snapshot_error": self.pending=False; self.status_data={}; self.chart_data=[]; self.portfolio_data=None; self.chart_at=0; self.portfolio_at=0; self.update_view()
-                elif kind=="urgent": self.toast("Close results: "+str(data)+"; verify MT5.",GOLD)
-                elif kind=="urgent_error": self.toast("Emergency: "+str(data),RED)
-                else:
-                    self.busy=False
-                    if kind=="error": self.toast(data,RED)
-                    elif cb: cb(data)
-        except queue.Empty: pass
-        self.root.after(90,self.pump)
-    def refresh(self):
-        if self.closed:return
-        if not self.pending and not self.busy:
-            self.pending=True
-            frame=self.chart_frame;old_chart=self.chart_data;old_portfolio=self.portfolio_data;chart_at=self.chart_at;portfolio_at=self.portfolio_at;old_login=self.status_data.get("login")
-            chart_due=self.page=="Overview" and time.monotonic()-chart_at>=15
-            portfolio_due=time.monotonic()-portfolio_at>=(4 if self.page=="Positions" else 10)
-            def snapshot():
-                try:
-                    snapshot=self.bridge.snapshot()
-                    changed=snapshot.get("login")!=old_login
-                    portfolio=None if changed else old_portfolio;pat=0 if changed else portfolio_at
-                    if portfolio_due or changed:
-                        try:portfolio=self.bridge.portfolio();pat=time.monotonic()
-                        except Exception:portfolio=None
-                    if (portfolio_due or changed) and portfolio is not None:
-                        new=self.journal.new_exits(snapshot["identity"] if not snapshot["demo"] else snapshot["login"],portfolio["exits"])
-                        for d in new:
-                            message=f"إغلاق صفقة {self.controller.mode()} #{d['ticket']} | صافي عملية الإغلاق {d['profit']:+.2f} USD"
-                            self.journal.add("CLOSE",message)
-                        if new and self.telegram.running:
-                            alert=" | ".join(f"إغلاق {self.controller.mode()} #{d['ticket']} {d['profit']:+.2f} USD" for d in new[:10])
-                            def notify_exit():
-                                try:self.telegram.notify(alert)
-                                except Exception:pass
-                            threading.Thread(target=notify_exit,daemon=True).start()
-                    chart=[] if changed else old_chart;cat=0 if changed else chart_at
-                    if chart_due or changed:
-                        try:chart=self.bridge.chart(frame,120);cat=time.monotonic()
-                        except Exception:chart=[]
-                    self.events.put(("snapshot",(snapshot,chart,portfolio,frame,cat,pat),None))
-                except Exception:
-                    if self.controller.status()[0] and not self.bridge.connected:
-                        if self.bridge.recovery:self.controller.wake.set()
-                        else:self.controller.pause("انقطع الربط أو تغيّر الحساب. تحقق من MT5.")
-                    self.events.put(("snapshot_error",None,None))
-            threading.Thread(target=snapshot,daemon=True).start()
-        self.root.after(1500,self.refresh)
-    def update_view(self):
-        s=self.status_data;enabled,signal=self.controller.status();c=self.settings.snapshot()
-        live=self.bridge.live;mode=self.mode_text()
-        self.connection.config(text="● "+mode,fg=RED if live or not self.bridge.connected else GREEN)
-        self.mode_badge.config(text=mode,fg=RED if live else GREEN if self.bridge.connected else MUTED)
-        self.mode_detail.config(text=("حقيقي مفعل" if self.bridge.permit else "حقيقي مقفل") if live else "XAUUSDm · Exness")
-        state="جاري استعادة الاتصال" if not self.bridge.connected and self.bridge.recovery else self.controller.state_reason
-        for en,ar in (("Daily profit threshold reached.","تم بلوغ هدف الربح اليومي"),("Daily loss threshold reached.","تم بلوغ حد الخسارة اليومية"),("Daily trade count threshold reached.","اكتمل عدد صفقات اليوم"),("Consecutive loss guard reached.","تم بلوغ حد الخسائر المتتالية"),("Daily realized drawdown guard reached.","تم بلوغ حد التراجع اليومي")):state=state.replace(en,ar)
-        self.state_bar.config(text=state,fg=GREEN if enabled and state=="يراقب السوق" else GOLD)
-        if time.monotonic()-getattr(self,"banner_time",0)>7:self.banner.config(text="")
-        if self.page=="Stats":self.update_stats();return
-        if self.page=="Positions":self.render_positions();return
-        if self.page=="Lab":self.update_lab();return
-        if self.page=="Activity":self.update_activity();return
-        if self.page=="Strategies":
-            for key,btn in self.strategy_buttons.items():
-                selected=key==c["school"];btn.config(text="✓ محددة" if selected else "اختيار",bg=GOLD if selected else CARD,fg=BG if selected else TEXT)
-            return
-        if self.page!="Overview":return
-        p=self.portfolio_data;net=p["daily"]["net"] if p else None
-        vals=[f"{s['balance']:,.2f} {s['currency']}" if s else "—",f"{s['equity']:,.2f} {s['currency']}" if s else "—",
-              f"{net:+.2f} {s['currency']}" if net is not None and s else "—",str(s["positions"]) if s else "—"]
-        for i,v in enumerate(vals):getattr(self,"metric_"+str(i)).config(text=v)
-        self.metric_2.config(fg=GREEN if net is not None and net>=0 else RED if net is not None else TEXT)
-        self.quote.config(text=(f"{s['bid']:.2f} / {s['ask']:.2f}" + (" · قديم" if time.time()-(s.get("quote_time") or 0)>30 else "")) if s and s["bid"] is not None else "—")
-        self.chart_time.config(text=(f"{self.chart_frame} · ATR14 {atr(self.chart_data) or 0:.2f} · UTC "+datetime.datetime.fromtimestamp(self.chart_data[-1]["time"],datetime.timezone.utc).strftime("%m-%d %H:%M")) if self.chart_data else "بانتظار بيانات MT5")
-        self.draw_chart()
-        title,desc,mode=CATALOG.get(c["school"],CATALOG["ICT"])
-        self.toggle.config(text="■ إيقاف الدخول" if enabled else "▶ تشغيل "+self.controller.mode(),bg="#72343d" if enabled else GOLD,fg=TEXT if enabled else BG)
-        self.engine_status.config(text=("● نشط" if state=="يراقب السوق" else "◷ انتظار") if enabled else "■ متوقف",fg=GREEN if enabled and state=="يراقب السوق" else GOLD)
-        self.selected_label.config(text=title);self.mode_label.config(text=mode+" • "+(c["model"] if requires_ai(c["school"]) else "لا استهلاك AI")+"\n"+self.controller.monitor_status)
-        self.signal.config(text={"WAIT":"انتظار فرصة","BUY":"شراء","SELL":"بيع"}.get(signal["action"],"انتظار"),fg=GREEN if signal["action"]=="BUY" else RED if signal["action"]=="SELL" else GOLD)
-        self.reason.config(text=safe_text(signal["reason"] if enabled else state,limit=210))
-        if not enabled:self.signal.config(text="الدخول متوقف",fg=MUTED)
-        for k,v,ok in (("MT5 / Exness","متصل" if s else "غير متصل",bool(s)),
-                        ("Telegram",self.telegram.state,self.telegram.running),
-                        ("AI engine","محلي" if not requires_ai(c["school"]) else ("مفتاح مضبوط" if c.get("openrouter_key") else "غير مضبوط"),not requires_ai(c["school"]) or bool(c.get("openrouter_key"))),
-                        ("Execution",state,enabled)):
-            self.status_labels[k].config(text=v,fg=GREEN if ok else MUTED)
-    def analyze(self): self.task("Analyzing actual candles…",lambda:self.controller.analyze(),lambda s:self.toast(s["action"]+" | "+s["reason"],GREEN if s["ok"] else RED))
-    def start_trading(self):
-        if not self.ready():return
-        if self.bridge.live and not messagebox.askyesno("LIVE · أموال حقيقية","تشغيل الدخول الآلي على "+self.mode_text()+"؟"):return
-        self.task("فحص صلاحيات التنفيذ…",lambda:self.controller.set_enabled(True),lambda _:self.update_view())
-    def stop_trading(self):
-        self.cancel_restore=True
-        self.controller.stop_requested.set()
-        self.controller.set_enabled(False)
-        self.toast("تم طلب إيقاف فتح الصفقات. الأمر الجاري قد يكتمل؛ راجع MT5.",GOLD)
-        self.update_view()
-    def emergency(self):
-        if not messagebox.askyesno(self.mode_text(),"إيقاف الدخول وإغلاق مراكز البرنامج فقط على الحساب المتصل؟"):return
-        self.controller.stop_requested.set()
-        self.toast("Emergency stop requested…",RED)
-        def close_positions():
-            try: self.events.put(("urgent",self.controller.emergency(),None))
-            except Exception as exc: self.events.put(("urgent_error",str(exc),None))
-        threading.Thread(target=close_positions,daemon=True).start()
-    def close(self):
-        if not messagebox.askyesno("Exit","إغلاق البرنامج؟ ستتوقف مراقبة الخروج المحلية وتبقى المراكز المفتوحة. قد يستأنف الديمو عند الفتح إذا فعّلت الخيار."):return
-        if not self.testing:
-            try:
-                if self.page=="Overview":self.persist_chart()
-                self.settings.save({"last_page":self.page,"window_size":f"{self.root.winfo_width()}x{self.root.winfo_height()}"})
-            except Exception as exc:self.toast(str(exc),RED)
-        self.closed=True; self.telegram.stop(); self.controller.stop_requested.set()
-        # Disable before disconnect, wait for any active execution to finish.
+            cfg=self.settings.snapshot()
+            def tg():
+                if not cfg["telegram_token"]:raise ValueError("توكن غير مضبوط")
+                try:r=request_json("https://api.telegram.org/bot"+cfg["telegram_token"]+"/getMe",timeout=10)
+                except Exception as exc:raise ValueError("Telegram: "+str(getattr(exc,"code",type(exc).__name__))) from None
+                if not r.get("ok"):raise ValueError("Token rejected")
+                return "Token accepted • "+self.telegram.state
+            return system_report(self.controller,check_model=model,telegram_check=tg)
+        self.submit("فحص النظام",work,lambda result:self.diag.setPlainText(report_text(result)))
+    def request_exit(self):
+        if self.closing:return
+        if self.busy:self.toast("انتظر نهاية العملية الجارية ثم أغلق البرنامج");return
+        if not self.confirm("خروج","إغلاق البرنامج يوقف إدارة الخروج المحلية. المراكز وSL/TP تبقى لدى الوسيط. متابعة؟"):return
+        self.closing=True;self.controller.stop_requested.set();self.toast("إغلاق آمن…")
         def shutdown():
-            self.controller.close(); self.bridge.disconnect(); self.events.put(("exit",None,None))
-        threading.Thread(target=shutdown,daemon=True).start()
-        self.toast("Shutting down safely…",GOLD)
-        def wait_exit():
             try:
-                while True:
-                    kind,_,_=self.events.get_nowait()
-                    if kind=="exit": self.root.destroy(); return
-            except queue.Empty: self.root.after(100,wait_exit)
-        wait_exit()
+                updates=getattr(self,"chart_updates",{});binding=getattr(self,"chart_binding","")
+                if updates and self.bridge.connected and self.bridge.identity==binding:
+                    try:self.settings.save(updates)
+                    except Exception:pass
+                self.telegram.stop();self.controller.close()
+                with self.controller.execution_lock:self.bridge.disconnect()
+            finally:self.events.put(("closed",0,None,None,{}))
+        threading.Thread(target=shutdown,daemon=True).start()
+    def closeEvent(self,e):
+        if self.allow_close or self.testing:e.accept()
+        else:e.ignore();self.request_exit()
 
-def self_test(report_path):
-    """Run from the actual standalone Windows executable; never connect or send orders."""
+def self_test(path):
     report={"app_version":VERSION,"ok":False}
     try:
         import numpy as np
-        bridge=GoldMT5Connector()
-        if bridge.api is None: raise RuntimeError(bridge.import_error or "MT5 library unavailable")
+        b=GoldMT5Connector()
+        if b.api is None:raise RuntimeError(b.import_error)
         required=("initialize","account_info","symbol_info_tick","copy_rates_from_pos","order_check","order_send")
-        if not all(callable(getattr(bridge.api,x,None)) for x in required): raise RuntimeError("Missing native API functions")
-        if float(np.mean(np.array([1.0,3.0])))!=2.0: raise RuntimeError("NumPy computation failed")
-        report.update(ok=True,mt5_version=bridge.api.__version__,numpy_version=np.__version__,functions=list(required))
-    except Exception as exc:
-        report["error"]=f"{type(exc).__name__}: {exc}"
-    Path(report_path).write_text(json.dumps(report,indent=2),encoding="utf-8")
-    return 0 if report["ok"] else 1
+        assert all(callable(getattr(b.api,x,None)) for x in required)
+        assert float(np.mean(np.array([1.,3.])))==2.
+        report.update(ok=True,mt5_version=b.api.__version__,numpy_version=np.__version__,qt_version=C.qVersion())
+    except Exception as e:report["error"]=str(e)
+    Path(path).write_text(json.dumps(report,indent=2),encoding="utf-8");return 0 if report["ok"] else 1
 
-def ui_test(report_path):
-    """Smoke-test all real Tk pages on Windows with no internet, no orders."""
-    report={"app_version":VERSION,"ok":False,"pages":[]}
-    root=None
+def ui_test(path,app):
+    report={"app_version":VERSION,"ok":False,"pages":[]};window=None
     try:
-        root=tk.Tk();app=App(root,testing=True);root.update()
-        for page in [*app.nav,"Overview","Strategies","Positions","Activity","Stats","Overview"]:
-            app.show(page);root.update_idletasks();root.update()
-            assert app.page==page and bool(app.body.winfo_children()),page
-            assert app.body.winfo_width()>200 and app.scroll.winfo_width()>200,page
-            report["pages"].append({"name":page,"content_width":app.body.winfo_width(),"content_height":app.body.winfo_reqheight()})
-        # Verify the actual Windows current-user encryption mechanism.
-        from settings import _dpapi
-        probe=b"gold-ai-ci-test"
-        assert _dpapi(_dpapi(probe),True)==probe
-        report["ok"]=True
-    except Exception as exc:report["error"]=f"{type(exc).__name__}: {exc}"
+        with tempfile.TemporaryDirectory() as tmp:
+            window=Terminal(True,Settings(Path(tmp)/"settings.json"));window.show()
+            preview=Path(path).parent/"ui-previews";preview.mkdir(exist_ok=True)
+            window.bridge.connected=True
+            for mode in ("DEMO","LIVE"):
+                window.mode=mode;window.bridge.live=mode=="LIVE";window.bridge.identity=mode+"|Exness-Test|123456"
+                window.status={"identity":window.bridge.identity,"login":"123456","server":"Exness-Test","demo":mode=="DEMO","balance":104.24,"equity":104.24,"currency":"USD","positions":0,"bid":3588.52,"ask":3588.72,"quote_time":int(time.time()),"trade_allowed":True}
+                window.portfolio={"daily":{"net":5.09},"positions":[],"exits":[]};window.config["school"]="Reversal";window.reason="يراقب السوق" if mode=="DEMO" else "الحساب الحقيقي مقفل";window.active=mode=="DEMO";window.signal={"action":"WAIT","reason":"بانتظار إشارة مكتملة حسب قواعد الاستراتيجية"}
+                now=int(time.time());data=[];last=3586.
+                for i in range(120):
+                    close=3586+math.sin(i*.22)*2.5+math.sin(i*.87)*.8+i*.018
+                    data.append({"time":now-(120-i)*300,"open":last,"close":close,"low":min(last,close)-.23,"high":max(last,close)+.31,"tick_volume":30+i%17});last=close
+                window.candles=data;window.theme();window.clear_pages()
+                for size in ((1366,768),(1920,1080)):
+                    window.resize(*size);app.processEvents()
+                    for page in PAGES:
+                        window.navigate(page);app.processEvents()
+                        assert window.stack.currentWidget().width()>650,(mode,size,page)
+                        assert window.stack.currentWidget().height()>360,(mode,size,page,window.stack.currentWidget().height())
+                        report["pages"].append([mode,*size,page])
+                        if page=="Overview":
+                            assert window.chart.height()>=190
+                            assert window.buy.isVisible() and window.exit_btn.isVisible()
+                            assert window.grab().save(str(preview/f"{mode.lower()}-{size[0]}.png"))
+                        elif size[0]==1366 and page in ("Strategies","Risk","Account"):
+                            window.grab().save(str(preview/f"{mode.lower()}-{page.lower()}.png"))
+                assert not window.bridge.permit
+            window.showFullScreen();app.processEvents();assert window.isFullScreen()
+            window.showNormal();app.processEvents()
+            if os.name=="nt":
+                from settings import _dpapi
+                probe=b"gold-ai-ci-test";assert _dpapi(_dpapi(probe),True)==probe
+            report["ok"]=True
+    except Exception as e:
+        import traceback;report["error"]=traceback.format_exc()
     finally:
-        if root is not None:root.destroy()
-    Path(report_path).write_text(json.dumps(report,indent=2),encoding="utf-8")
-    return 0 if report["ok"] else 1
+        if window:window.close()
+    Path(path).write_text(json.dumps(report,indent=2),encoding="utf-8");return 0 if report["ok"] else 1
 
 def main():
+    if len(sys.argv)==3 and sys.argv[1]=="--self-test":return self_test(sys.argv[2])
     if len(sys.argv)==3 and sys.argv[1]=="--ui-test":
-        sys.exit(ui_test(sys.argv[2]))
-    if len(sys.argv)==3 and sys.argv[1]=="--self-test":
-        sys.exit(self_test(sys.argv[2]))
-    if os.name!="nt":
-        print("Gold AI Bridge needs Windows and the installed MT5 terminal.")
-        return
+        app=W.QApplication([]);app.setStyle("Fusion");return ui_test(sys.argv[2],app)
+    if os.name!="nt":print("Gold AI requires Windows / MT5.");return 1
     import ctypes
     ctypes.windll.kernel32.CreateMutexW.restype=ctypes.c_void_p
     mutex=ctypes.windll.kernel32.CreateMutexW(None,False,"Local\\GoldAIBridgeDesktop")
     if ctypes.windll.kernel32.GetLastError()==183:
-        ctypes.windll.user32.MessageBoxW(None,"Gold AI Bridge is already running.","Gold AI Bridge",0x40); return
-    root=tk.Tk(); App(root); root.mainloop()
-
-if __name__=="__main__":main()
+        ctypes.windll.user32.MessageBoxW(None,"Gold AI Bridge is already running.","Gold AI Bridge",0x40);return 1
+    app=W.QApplication([]);app.setStyle("Fusion");window=Terminal();window.showFullScreen()
+    return app.exec() if hasattr(app,"exec") else app.exec_()
+if __name__=="__main__":sys.exit(main())

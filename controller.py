@@ -14,6 +14,7 @@ class Controller:
         self.paper=Paper(journal)
         self.paper_lock=threading.RLock()
         self.soft_failures=0
+        self.retry_after=0.0
         self.managed_cache={};self.close_blocked=set();self.stop_update={};self.monitor_status="متوقف"
         self.last_outcome_scan=0;self.monitor_active=False
         self.last_execution={};self.last_ai_metrics={}
@@ -43,18 +44,41 @@ class Controller:
             self.set_enabled(False)
             with self.paper_lock:self.paper.stop()
             self.settings.save(updates)
-    def set_enabled(self, enabled, remote=False):
+    def apply_settings(self, updates):
+        """Atomic settings changes; invalidate in-flight signals without auto-starting.
+        Only an explicit start can arm execution; existing position policies stay frozen.
+        """
+        from risk_manager import risk_config_valid
+        with self.config_lock, self.execution_lock:
+            current=self.settings.snapshot()
+            updates={k:v for k,v in updates.items() if current.get(k)!=v}
+            if not updates:return
+            candidate={**current,**updates}
+            if self.status()[0]:
+                if not risk_config_valid(candidate):raise BridgeError("أوقف الدخول أولاً قبل تعديل حدود غير صالحة.")
+                if requires_ai(candidate["school"]) and not candidate.get("openrouter_key"):
+                    raise BridgeError("الاستراتيجية تحتاج مفتاح الذكاء الاصطناعي.")
+            self.settings.save(updates)
+            with self.lock:
+                self.generation+=1
+                self.last_auto_bar=None
+                self.retry_after=0
+            self.wake.set()
+            self.journal.add("INFO","تم حفظ الإعدادات؛ حالة الدخول لم تتغير")
+    def set_enabled(self, enabled, remote=False, expected_generation=None):
         if enabled:
             with self.config_lock:
                 if remote and (self.mode()=="LIVE" or not self.settings.snapshot().get("remote_demo_enabled")): raise BridgeError("التشغيل عن بُعد غير مفعّل.")
                 with self.paper_lock:
                     if self.paper.active or self.paper.position:raise BridgeError("أوقف وأغلق المحاكاة أولاً.")
-                return self._set_enabled(True)
+                return self._set_enabled(True, expected_generation)
         self.stop_requested.set()
         return self._set_enabled(False)
-    def _set_enabled(self, enabled):
+    def _set_enabled(self, enabled, expected_generation=None):
         if enabled:
-            with self.lock: initial=self.generation
+            with self.lock:
+                initial=self.generation
+                if expected_generation is not None and initial!=expected_generation:raise BridgeError("تم إلغاء طلب التشغيل.")
             from risk_manager import risk_config_valid
             # Never acquire MT5 locks while holding the controller lock.
             a=self.bridge.snapshot()
@@ -71,7 +95,7 @@ class Controller:
             self.enabled=bool(enabled)
             if enabled:
                 self.bound=a.get("identity","");self.stop_requested.clear();self.soft_failures=0
-                self.state_reason="يراقب السوق";self.last_auto_bar=None
+                self.state_reason="يراقب السوق";self.last_auto_bar=None;self.retry_after=0
                 self.last={"action":"WAIT","reason":"بانتظار الفحص","ok":True}
             else:self.state_reason="تم إيقاف الدخول"
             self.generation+=1
@@ -91,6 +115,7 @@ class Controller:
                 generation=self.generation
                 if automatic and (not self.enabled or self.stop_requested.is_set()): return self.last.copy()
             c=self.settings.snapshot()
+            if automatic and time.monotonic()<self.retry_after:return self.last.copy()
             if automatic:
                 if self.bound and self.bound!=self.bridge.identity:
                     self.pause("تغير الحساب");return self.last.copy()
@@ -142,8 +167,11 @@ class Controller:
                     self.soft_failures+=1
                     if signal.get("code") in (408,429,500,502,503,504) or signal.get("kind") in ("network","local_budget"):
                         self.state_reason="بانتظار عودة خدمة الذكاء · "+signal["reason"][:110]
-                    elif signal.get("kind")=="incomplete" and self.soft_failures<3:
-                        self.journal.add("WARN","AI truncated; skipped this candle. No immediate retry.")
+                        self.retry_after=time.monotonic()+min(300,10*2**min(self.soft_failures,5))
+                    elif signal.get("kind")=="incomplete" or signal.get("code") in (401,402,403,404):
+                        self.retry_after=time.monotonic()+min(900,30*2**min(self.soft_failures,5))
+                        self.state_reason="انتظار خدمة القرار · "+signal["reason"][:110]
+                        self.journal.add("WARN","AI response rejected; no order; backoff before retry.")
                     else:self.pause("تم إيقاف التداول الآلي بعد خطأ في محرك القرار؛ افحص النظام ثم أعد التشغيل. "+signal["reason"])
             elif signal.get("ok"):self.soft_failures=0
             if automatic and signal.get("ok") and signal["action"] in ("BUY","SELL"):
@@ -247,20 +275,22 @@ class Controller:
             if not risk_config_valid(c):raise BridgeError("اضبط حدود المخاطر أولاً.")
             if c["school"] in ("AI_Autonomous","Hybrid"):raise BridgeError("Paper يدعم القواعد المحلية وSmartAuto المحلي فقط.")
             contract=self.bridge.contract()
-            with self.paper_lock:self.paper.start(c,contract)
+            with self.paper_lock:self.paper.start(c,contract,self.bridge.account_key())
         self.wake.set()
     def stop_paper(self,close=False):
         with self.paper_lock:
             self.paper.stop()
-            if close and self.paper.position:self.paper.mark(self.bridge.quote(),force=True)
+            if close and self.paper.position:
+                if self.paper.account!=self.bridge.account_key():raise BridgeError("حساب المحاكاة مختلف؛ أعد ربط الحساب الأصلي.")
+                self.paper.mark(self.bridge.quote(),force=True)
         self.wake.set()
     def paper_status(self):
-        with self.paper_lock:return {"active":self.paper.active,"position":self.paper.position.copy() if self.paper.position else None,"reason":self.paper.reason,**self.journal.paper_stats()}
+        with self.paper_lock:return {"active":self.paper.active,"position":self.paper.position.copy() if self.paper.position else None,"reason":self.paper.reason,**self.journal.paper_stats(self.bridge.account_key() if self.bridge.connected else "unconnected")}
     def manage_once(self):
         if not self.bridge.connected:self.monitor_active=False;return
         # Broader history calls are deliberately moved out of the fast path.
         with self.paper_lock:
-            if self.paper.position:
+            if self.paper.position and self.paper.account==self.bridge.account_key():
                 try:self.paper.mark(self.bridge.quote())
                 except BridgeError:pass
         positions=self.bridge.managed_positions()
@@ -272,7 +302,9 @@ class Controller:
             active={p["position"] for p in positions}
             for pid in self.journal.pending_memory(account):
                 if pid not in active:
-                    outcome=self.bridge.position_outcome(pid)
+                    with self.bridge.lock:
+                        if self.bridge.account_key()!=account:break
+                        outcome=self.bridge.position_outcome(pid)
                     if outcome is not None:self.journal.record_outcome(account,pid,outcome)
         for p in positions:
             key=(p["account"],p["position"])
@@ -292,7 +324,9 @@ class Controller:
             reason="target" if net is not None and target>0 and net>=target else "time" if max_hold>0 and time.time()-p["time"]>=max_hold else ""
             if reason:
                 try:
-                    with self.execution_lock:self.bridge.close_demo(p["ticket"],self.journal,policy,reason)
+                    with self.execution_lock:
+                        if self.bridge.account_key()!=p["account"]:continue
+                        self.bridge.close_demo(p["ticket"],self.journal,policy,reason)
                     self.journal.add("CLOSE",f"Smart exit #{p['ticket']} | {reason} | estimate {net}")
                     self._alert(f"إغلاق تلقائي {self.mode()} #{p['ticket']} | {reason}؛ الصافي الفعلي من سجل MT5.")
                 except BridgeError as exc:
@@ -311,6 +345,7 @@ class Controller:
                     trailing=q["bid"]-distance if direction==1 else q["ask"]+distance
                     stop=max(stop,trailing) if direction==1 else min(stop,trailing)
                 with self.execution_lock:
+                    if self.bridge.account_key()!=p["account"]:continue
                     if self.bridge.tighten_stop(p["ticket"],stop):self.journal.add("INFO",f"Protective stop tightened #{p['ticket']} | {stop:.2f}")
             except BridgeError as exc:
                 self.close_blocked.add(key);self.pause(str(exc))
@@ -321,9 +356,10 @@ class Controller:
                 except Exception as exc:self.monitor_status=safe_text(str(exc),limit=120)
             else:self.monitor_status="MT5 غير متصل"
             self.stop_event.wait(.7 if self.bridge.connected and self.monitor_active else 2)
-    def emergency(self):
+    def emergency(self,expected_identity=None):
         self.set_enabled(False)
         with self.execution_lock:
+            if expected_identity is not None and self.bridge.snapshot()["identity"]!=expected_identity:raise BridgeError("تغير الحساب")
             outcomes=[]
             for p in self.bridge.managed_positions():
                 try:self.bridge.close_demo(p["ticket"],self.journal,self.settings.snapshot(),"emergency");outcomes.append((p["ticket"],True))

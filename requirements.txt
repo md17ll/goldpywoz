@@ -1,2 +1,4 @@
 MetaTrader5==5.0.6231; platform_system == "Windows"
 numpy==2.5.5; platform_system == "Windows"
+
+PySide6-Essentials==6.8.3; platform_system == "Windows"

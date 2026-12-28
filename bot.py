@@ -272,6 +272,8 @@ class Telegram:
         with self.controller.config_lock:
             if self.controller.mode()=="LIVE" and action not in ("main_menu","menu_gold","menu_stats","menu_positions","menu_mt5","stop","health","health_all","menu_lab","menu_calendar","menu_strategies","menu_ai","ai_key","ai_test_confirm","ai_test"):
                 return self.render("الحساب الحقيقي · التحكم بالتنفيذ والإعدادات من ويندوز فقط.",keyboard([BACK_ROW]))
+            if (action.startswith(("school:","risk:","model:")) or action in ("model_custom","paper_start","emergency")) and not self.controller.bridge.connected:
+                return self.render("اربط حساب MT5 أولاً.",keyboard([BACK_ROW]))
             return self._dispatch(action)
     def _dispatch(self,action):
         c=self.settings.snapshot()
@@ -279,7 +281,7 @@ class Telegram:
         elif action=="menu_gold": self.gold()
         elif action=="menu_strategies": self.strategies()
         elif action.startswith("school:") and action[7:] in CATALOG:
-            self.controller.configure({"school":action[7:]});self.strategies("تم اختيار الاستراتيجية. التداول متوقف حتى تبدأه مجدداً.")
+            self.controller.apply_settings({"school":action[7:]});self.strategies("تم حفظ الاستراتيجية؛ حالة المحرك لم تتغير.")
         elif action=="stop": self.controller.set_enabled(False);self.gold("تم إيقاف إرسال أوامر جديدة. الصفقات القائمة تبقى مفتوحة.")
         elif action=="start_confirm":
             if not c.get("remote_demo_enabled"):
@@ -301,7 +303,7 @@ class Telegram:
             self._long("⏳ اختبار استجابة النموذج...",keyboard([[("↩️ رجوع","menu_ai")]]),
                 lambda:self.controller.ai.test_model(self.settings.snapshot()),lambda r:("✅ " if r.get("ok") else "❌ ")+model_summary(r),self.ai_keys())
         elif action in ("model:free","model:auto"):
-            self.controller.configure({"model":"openrouter/free" if action=="model:free" else "openrouter/auto"});self.ai_page("تم تغيير النموذج، وأوقفنا التداول.")
+            self.controller.apply_settings({"model":"openrouter/free" if action=="model:free" else "openrouter/auto"});self.ai_page("تم حفظ النموذج؛ حالة المحرك لم تتغير.")
         elif action=="model_custom":
             self.render("✏ أرسل اسم النموذج كما يظهر في OpenRouter، مثال: openrouter/free.\nلا ترسل مفتاح API هنا.",keyboard([[("↩️ رجوع","menu_ai")]]),input_state=("model",None))
         elif action=="health": self.health()
@@ -351,21 +353,23 @@ class Telegram:
         elif action=="emergency_confirm":
             self.render("🚨 إيقاف التداول وإغلاق صفقات البوت التجريبية فقط؟\nلا تغلق هذه العملية الصفقات اليدوية أو الحقيقية.",keyboard([[("تأكيد الإغلاق","emergency")],[("↩️ رجوع","menu_risk")]]))
         elif action=="emergency":
+            expected=self.controller.bridge.snapshot()["identity"]
+            if not expected.startswith("DEMO|"):return self.main()
             self.controller.set_enabled(False)
             def formatter(results):
                 if not results: return "تم إيقاف التداول. لا توجد صفقات Demo خاصة بالبوت للإغلاق."
                 return "نتائج طلبات الإغلاق:\n"+"\n".join(f"{ticket}: {'مؤكد' if ok else 'غير مؤكد'}" for ticket,ok in results)+"\nراجع MT5."
-            self._long("⏳ جاري إغلاق صفقات البوت فقط...",keyboard([[("↩️ رجوع","menu_risk")]]),self.controller.emergency,formatter,self.risk_keys(),parallel=True,important=True)
+            self._long("⏳ جاري إغلاق صفقات البوت فقط...",keyboard([[("↩️ رجوع","menu_risk")]]),lambda:self.controller.emergency(expected_identity=expected),formatter,self.risk_keys(),parallel=True,important=True)
     def handle_input(self,state,text):
         with self.controller.config_lock:
-            if self.controller.mode()=="LIVE":return self.main()
+            if self.controller.mode()=="LIVE" or not self.controller.bridge.connected:return self.main()
             return self._input(state,text)
     def _input(self,state,text):
         kind,key=state
         if kind=="model":
             if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{1,149}(?::[a-zA-Z0-9._-]+)?",text) or text.startswith("sk-or-") or "/" not in text:
                 self.render("اسم النموذج غير صالح. أرسل معرفاً مثل openrouter/free، وليس المفتاح.",keyboard([[("↩️ رجوع","menu_ai")]]),input_state=state);return
-            self.controller.configure({"model":text});self.ai_page("تم الحفظ. التداول متوقف.")
+            self.controller.apply_settings({"model":text});self.ai_page("تم الحفظ؛ حالة المحرك لم تتغير.")
         elif kind=="risk" and key in RISK_FIELDS:
             label,minimum,maximum=RISK_FIELDS[key]
             digits=str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫","01234567890123456789.")
@@ -378,7 +382,7 @@ class Telegram:
                 if c.get("trailing_start_usd",0)>0 and c.get("trailing_distance",0)<=0:raise ValueError()
             except ValueError:
                 self.render("القيمة غير صالحة أو المخاطرة تتجاوز حد الخسارة. أرسل رقماً صحيحاً.",keyboard([[("↩️ رجوع","menu_exit" if key in EXIT_FIELDS else "menu_risk")]]),input_state=state);return
-            self.controller.configure({key:value});(self.exit_page if key in EXIT_FIELDS else self.risk_page)("تم حفظ "+label+". التداول متوقف.")
+            self.controller.apply_settings({key:value});(self.exit_page if key in EXIT_FIELDS else self.risk_page)("تم حفظ "+label+". حالة المحرك لم تتغير.")
 
 if __name__=="__main__":
     print("Gold AI Bridge runs locally on Windows. Run desktop.py. Do not start a second Telegram poller.")

@@ -1,4 +1,4 @@
-# Gold AI Bridge 2.2.0 · Windows x64
+# Gold AI Bridge 3.0.0 · Windows x64
 
 This build can execute real XAUUSDm orders. Verify the MT5 account and server before authorizing. The same dashboard follows the account connected in MT5, one at a time. A new live profile has no risk budget. Enable locally by typing the account number and separately starting or confirming an order. Live permission is session-only. Telegram cannot enable live execution. A manual stop stops entries only. Locking live disables local exit management as well. Monitor existing positions in MT5.
 
@@ -79,7 +79,7 @@ python -m unittest discover -s tests -v
 - The compact AI request has a 1,400-token output cap; no automatic retries on errors and no execution for incomplete output.
 - Added real MT5 chart, positions and seven-day exits, optional daily entry count limit and 60-second default cooldown. Risk inputs must still be set explicitly; existing limits and encrypted settings are kept. Real account stays read-only. Only one gold position/order at a time; stop prevents new orders, emergency closes only own Demo positions. Broker gaps/slippage can exceed configured risk.
 - No manual analysis button in the main UI. Trading must be consciously started; it never auto-starts after restart.
-- CI tests native MT5 import, frozen Tk page navigation and DPAPI, installer/reinstall and persistence; live broker execution remains to be verified on a user Demo account.
+- CI tests native MT5 import, frozen Qt page navigation and DPAPI, installer/reinstall and persistence; live broker execution remains to be verified on a user Demo account.
 
 ### 2.1.0 — Gold AI Trading Terminal
 - Manual BUY/SELL and selected-position close from Windows, Demo only. Manual order pauses automated entry, same broker preflight and risk-sized lot, one position/order at a time; no repeated uncertain requests. MT5 must remain running.
@@ -91,3 +91,10 @@ python -m unittest discover -s tests -v
 - Trade memory ranks candidates using confirmed average realized outcomes after 20 closed positions per strategy/account. No neural retraining, auto risk escalation or automatic strategy parameter changes. Paper uses live quotes and local rules, no broker sends; estimates transaction costs. Historical lab uses completed M1/M5/M15/H1 OHLC, chronological 70/30 periods, conservative ambiguous-stop policy, estimated spread/slippage/fees; not exact tick replay, AI testing, optimization or validation of future returns. Historical result does not simulate news, trailing or all live gates.
 - OpenRouter configurable low reasoning, strict JSON and optional explicitly selected fallback; logical daily analysis-call cap is not a monetary budget. Truncated responses skip candles; repeated failures pause execution. Telegram edits its own control panel and includes exit/risk/learning/paper/calendar status.
 - In-place installer preserves data and DPAPI keys. No real-money order execution; no automatic restart of trading. Test on Demo only.
+
+## 3.0.0 — Gold AI Terminal
+- Native Qt 6 Widgets UI, fullscreen by default, F11 toggle and Escape leaves fullscreen.
+- Demo / Live workspaces, verified account type from MT5 and new profile colors; switching disconnects the prior account and stops its local position management. A real account must be explicitly unlocked on Windows.
+- No network, MT5 or SQLite operations on the GUI event loop. Main dashboard fits 1366×768; larger windows scale.
+- Atomic settings changes invalidate old decisions without automatically enabling entry; safety locks and daily limits remain enforced. Transient or incomplete AI responses skip orders with backoff.
+- Existing app ID and data directory are unchanged. The installer upgrades in place.

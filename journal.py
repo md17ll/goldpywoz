@@ -15,6 +15,8 @@ class Journal:
             self.db.execute("CREATE TABLE IF NOT EXISTS close_attempts (account TEXT, position INTEGER, ts INTEGER, PRIMARY KEY(account,position))")
             self.db.execute("CREATE TABLE IF NOT EXISTS ai_usage (day TEXT PRIMARY KEY, calls INTEGER NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS paper_results (id INTEGER PRIMARY KEY, ts INTEGER, details TEXT, net REAL)")
+            if "account" not in [r[1] for r in self.db.execute("PRAGMA table_info(paper_results)")]:
+                self.db.execute("ALTER TABLE paper_results ADD COLUMN account TEXT NOT NULL DEFAULT 'legacy'")
             self.db.execute("CREATE TABLE IF NOT EXISTS pending_send (account TEXT PRIMARY KEY, ts INTEGER)")
     def pending_send(self,account):
         with self.lock:return self.db.execute("SELECT 1 FROM pending_send WHERE account=?",(str(account),)).fetchone() is not None
@@ -59,11 +61,11 @@ class Journal:
         with self.lock:
             row=self.db.execute("SELECT calls FROM ai_usage WHERE day=?",(day,)).fetchone()
         return row[0] if row else 0
-    def add_paper(self,details,net):
-        with self.lock,self.db:self.db.execute("INSERT INTO paper_results(ts,details,net) VALUES(?,?,?)",(int(time.time()),json.dumps(details,ensure_ascii=False),float(net)))
-    def paper_stats(self):
+    def add_paper(self,details,net,account="legacy"):
+        with self.lock,self.db:self.db.execute("INSERT INTO paper_results(ts,details,net,account) VALUES(?,?,?,?)",(int(time.time()),json.dumps(details,ensure_ascii=False),float(net),str(account)))
+    def paper_stats(self,account=None):
         with self.lock:
-            n,net=self.db.execute("SELECT COUNT(*),COALESCE(SUM(net),0) FROM paper_results").fetchone()
+            n,net=self.db.execute("SELECT COUNT(*),COALESCE(SUM(net),0) FROM paper_results"+(" WHERE account=?" if account is not None else ""),(str(account),) if account is not None else ()).fetchone()
         return {"count":n,"net":net}
     def new_exits(self,account,exits):
         """First read is a silent baseline. Subsequent broker exit deals notify once."""
