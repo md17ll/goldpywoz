@@ -20,7 +20,48 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Build Windows executable
-        run: python -m PyInstaller --noconfirm --clean --windowed --onefile --name Gold-AI-Bridge --collect-all MetaTrader5 desktop.py
+        run: python -m PyInstaller --noconfirm --clean --windowed --onefile --name Gold-AI-Bridge --icon assets/gold-ai.ico --collect-all MetaTrader5 desktop.py
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed" }
+          }
+          if (!(Test-Path $iscc)) { throw "Inno Setup compiler not found" }
+          & $iscc "Gold-AI-Bridge.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed" }
+      - name: Test silent installation, update and uninstall
+        shell: pwsh
+        run: |
+          $setup = Join-Path $PWD 'installer-output\Gold-AI-Bridge-Setup-1.0.0.exe'
+          $install = Join-Path $env:LOCALAPPDATA 'Programs\Gold AI Bridge'
+          $data = Join-Path $env:LOCALAPPDATA 'GoldAIBridge'
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $marker = Join-Path $data 'setup-preserve-test.txt'
+          Set-Content -Path $marker -Value 'preserve'
+          $args = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=desktopicon,autostart'
+          $p = Start-Process -FilePath $setup -ArgumentList $args -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Fresh installation failed: $($p.ExitCode)" }
+          $exe = Join-Path $install 'Gold-AI-Bridge.exe'
+          if (!(Test-Path $exe)) { throw 'Installed executable missing' }
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash 'dist\Gold-AI-Bridge.exe').Hash) { throw 'Installed executable hash mismatch' }
+          $desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Gold AI Bridge.lnk'
+          $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'Gold AI Bridge.lnk'
+          if (!(Test-Path $desktop) -or !(Test-Path $startup)) { throw 'Requested shortcuts missing' }
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=desktopicon' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or !(Test-Path $marker) -or (Test-Path $startup)) { throw 'In-place update or startup opt-out failed' }
+          $uninstaller = Join-Path $install 'unins000.exe'
+          $p = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path $exe) -or (Test-Path $desktop) -or !(Test-Path $marker)) { throw 'Uninstall or preservation failed' }
+          Write-Host 'Verified: install, shortcuts, in-place update, startup opt-out, uninstall, persistent data.'
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gold-AI-Bridge-Setup-1.0.0
+          path: installer-output/Gold-AI-Bridge-Setup-1.0.0.exe
+          if-no-files-found: error
       - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:

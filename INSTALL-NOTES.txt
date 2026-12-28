@@ -1,0 +1,16 @@
+GOLD AI BRIDGE — Windows x64, version 1.0.0
+
+This setup installs the local Gold AI Bridge desktop application.
+MetaTrader 5 must be installed separately on your computer.
+
+- Connect to an Exness Standard account (XAUUSDm).
+- Automated execution is DEMO ONLY; live accounts are read-only.
+- The application starts with automated trading stopped.
+- Your computer, MT5, and the bridge must stay running.
+- Optional startup launches the application; it does not activate trading.
+- Stop the old Telegram polling instance before running the local bot.
+- The installer does not erase account settings or the local activity journal.
+- Close Gold AI Bridge before installing an update or uninstalling it.
+- Both the installer and program are unsigned.
+
+For more details, read README.md in the installation directory.
