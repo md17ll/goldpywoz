@@ -429,7 +429,7 @@ class Controller:
         return res
     def start_paper(self):
         with self.config_lock:
-            self.set_enabled(False);c=self.effective(self.settings.snapshot())
+            self.set_enabled(False);snap=self.bridge.risk_snapshot();c={**self.effective(self.settings.snapshot(),snap),"profile_balance":min(snap["balance"],snap["equity"]),"profile_demo":snap["demo"]}
             from risk_manager import risk_config_valid
             if not risk_config_valid(c):raise BridgeError("اضبط حدود المخاطر أولاً.")
             if c["school"]==ULTRA:raise BridgeError("Ultra له مختبر Tick Replay منفصل؛ اختر الاختبار التاريخي.")

@@ -71,6 +71,10 @@ class Ledger:
             if bal<=0:return None
             try:return effective(c,{"balance":bal,"equity":bal,"demo":c.get("profile_demo",True)})
             except ValueError:return None
+        if c.get("risk_equity_pct",0)>0:
+            bal=self.start+self.total
+            if bal<=0:return None
+            return {**c,"risk_budget":min(c["risk_budget"],bal*c["risk_equity_pct"]/100)}
         return c.copy()
     def allowed(self,t,spread):
         self.roll(t);c=self.current()
@@ -84,7 +88,7 @@ class Ledger:
         (c.get("max_drawdown_usd",0)>0 and self.daily_peak-self.daily>=c["max_drawdown_usd"],"drawdown"),
         (c.get("max_weekly_loss",0)>0 and self.weekly<=-c["max_weekly_loss"],"weekly_loss"),
         (c.get("weekly_profit_limit",0)>0 and self.weekly>=c["weekly_profit_limit"],"weekly_target"),
-        (c.get("profit_lock_start",0)>0 and self.daily_peak>=c["profit_lock_start"] and self.daily<=self.daily_peak*c.get("profit_lock_fraction",0),"profit_lock"),
+        (c.get("profit_lock_start",0)>0 and c.get("profit_lock_fraction",0)>0 and self.daily_peak>=c["profit_lock_start"] and self.daily<=self.daily_peak*c.get("profit_lock_fraction",0),"profit_lock"),
         (t-self.last_entry<c.get("cooldown_seconds",60),"cooldown"))
         for blocked,reason in checks:
             if blocked:return None,reason

@@ -61,6 +61,9 @@ class Release430(unittest.TestCase):
         a,_=l.allowed(t+60,.02);self.assertLess(a["risk_budget"],.75)
         l.finish(-1.5,t+61);self.assertIn(l.allowed(t+120,.02)[1],("daily_loss","drawdown"))
         self.assertIsNotNone(l.allowed(t+86400,.02)[0])
+    def test_custom_equity_ceiling(self):
+        c={**DEFAULTS,"risk_budget":10.,"max_daily_loss":20.,"risk_equity_pct":1.,"profile_balance":100.}
+        l=Ledger(c);self.assertEqual(l.allowed(1704067200,.02)[0]["risk_budget"],1.)
     def test_ultra_model_and_exit(self):
         m=fixture();c=cfg(school=ULTRA);sig=StrategyEngine(None).decide(m,c)
         m=route_signal(m,sig,ULTRA);m.update(ultra=True,ultra_distance=sig["ultra_distance"])

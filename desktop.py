@@ -1164,7 +1164,7 @@ class Terminal(W.QMainWindow):
             if not 1<=days<=14 or days!=d["days"] or d["lab_virtual_balance"]<=0 or any(not math.isfinite(v) or v<0 for v in d.values()):raise ValueError()
         except (ValueError,OverflowError):self.toast("قيم الاختبار غير صالحة",True);return
         raw={**self.config,"paper_fee_usd":d["paper_fee_usd"]}
-        try:cfg=raw if synthetic else effective(raw,self.status)
+        try:cfg=raw if synthetic else {**effective(raw,self.status),"profile_balance":min(self.status["balance"],self.status["equity"]),"profile_demo":self.status["demo"]}
         except (ValueError,TypeError) as exc:self.toast(str(exc),True);return
         identity=self.status.get("identity");mode=self.mode;generation=self.generation
         def cancelled():return self.closing or self.generation!=generation or (not synthetic and (self.bridge.identity!=identity or not self.bridge.connected))

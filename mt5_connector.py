@@ -333,11 +333,15 @@ class GoldMT5Connector:
             if not positive(v):return "بيانات ATR غير كافية"
             levels=trade_levels("BUY",market["ask"],v*c.get("atr_stop_mult",1 if scalp else 1.5),(info.trade_stops_level+2)*info.point+market["ask"]-market["bid"],info.digits,c.get("target_rr",2))
             if not levels:return "لا يمكن تقدير الوقف"
-            d=c.get("max_deviation_points",10)*info.point
-            loss=api.order_calc_profit(api.ORDER_TYPE_BUY,SYMBOL,lot,market["ask"]+d,levels[0]-d)
+            if c.get("strict_mode",False):
+                spec={"point":info.point,"min":info.volume_min,"max":info.volume_max,"step":info.volume_step}
+                profit=lambda volume,p1,p2:api.order_calc_profit(api.ORDER_TYPE_BUY,SYMBOL,volume,p1,p2)
+                plan,detail=strict_order_plan(c,c["risk_budget"],market["ask"],*levels,spec,profit,c.get("fixed_lot",0),a.equity)
+                if not plan:return "تقدير BUY فقط: "+detail["reason"]
+                return f"تقدير BUY فقط: {plan['volume']:g} lot · مخاطرة {plan['risk']:.2f} / {c['risk_budget']:.2f} USD · انحراف {plan['deviation_points']} / {c.get('max_deviation_points',10)} نقطة"
+            loss=api.order_calc_profit(api.ORDER_TYPE_BUY,SYMBOL,lot,market["ask"],levels[0])
             if loss is None or not math.isfinite(loss) or loss>=0:return "تقدير المخاطرة غير متاح"
-            cost=abs(loss)+c.get("exit_fee_buffer_usd",0)
-            return f"تقدير اللوت {lot:g}: {cost:.2f} USD / سقف {c['risk_budget']:.2f} USD"+(" • لا يكفي السقف" if cost>c["risk_budget"] else " • ضمن سقف الصفقة (تقديري)")
+            return f"تقدير BUY فقط {lot:g}: {abs(loss):.2f} USD / سقف {c['risk_budget']:.2f} USD"
     def execute_demo(self, action, market, config, journal, allowed=lambda: True):
         """One demo-only order; validate independently, never retry uncertain execution."""
         with self.lock:

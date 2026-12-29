@@ -22,7 +22,7 @@ def generate(seed=430,minutes=360,spread=.08,cancel=lambda:False):
             if i>=0:
                 sp=spread*(3 if phase==5 and j>=190 else 1)
                 ticks.append({"time_msc":t*1000+j*200,"bid":price,"ask":round(price+sp,4)})
-        rows.append({"time":t,"open":o,"high":h,"low":l,"close":price,"tick_volume":count,"spread":round(spread/.01)})
+        rows.append({"time":t,"open":o,"high":h,"low":l,"close":price,"tick_volume":count,"spread":math.ceil(spread*(3 if i>=0 and phase==5 else 1)/.01-1e-10)})
     frames={"M1":rows}
     for key,d in DURATIONS.items():
         if key=="M1":continue
