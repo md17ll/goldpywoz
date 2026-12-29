@@ -21,7 +21,7 @@ def read_calendar(path):
         events.append({"time":t,"currency":cur,"importance":importance,"title":str(e["title"])[:150]})
     return {"start":start,"end":end,"events":sorted(events,key=lambda e:e["time"]),"source":str(obj.get("source","ملف مستورد"))[:150]}
 
-def entry_guard(config,now=None):
+def entry_guard(config,now=None,calendar=None,loaded=False):
     now=time.time() if now is None else now
     if config.get("session_enabled"):
         dt=datetime.datetime.fromtimestamp(now,UTC)
@@ -29,9 +29,12 @@ def entry_guard(config,now=None):
         start,end=config["session_start_utc"],config["session_end_utc"]
         if not (start<=hour<end if start<end else hour>=start or hour<end):return "خارج نافذة التداول UTC."
     if config.get("news_enabled"):
-        try:cal=read_calendar(config.get("news_file",""))
+        try:cal=calendar if loaded else read_calendar(config.get("news_file",""))
+        except (ValueError,TypeError,KeyError,OSError):cal=None
+        if cal is None:return "فلتر الأخبار مفعّل لكن بيانات التقويم غير متاحة."
+        # The imported coverage is checked against the historical/real clock.
+        try:before=60*config.get("news_before_min",15);after=60*config.get("news_after_min",15)
         except (ValueError,TypeError,KeyError,OSError) as exc:return "فلتر الأخبار مفعّل لكن بيانات التقويم غير متاحة."
-        before=60*config.get("news_before_min",15);after=60*config.get("news_after_min",15)
         if not cal["start"]<=now-after<=now+before<=cal["end"]:return "تغطية التقويم غير كافية؛ تم منع الدخول."
         for e in cal["events"]:
             if e["currency"]=="USD" and e["importance"]=="high" and e["time"]-before<=now<=e["time"]+after:return "فترة حماية خبر USD: "+e["title"]

@@ -1,4 +1,4 @@
-GOLD AI BRIDGE — Windows x64, version 4.2.0
+GOLD AI BRIDGE — Windows x64, version 4.3.0
 
 This setup installs the local Gold AI Bridge desktop application.
 MetaTrader 5 must be installed separately on your computer.
@@ -17,3 +17,5 @@ For more details, read README.md in the installation directory.
 
 
 4.1: enter daily goal and exact lot in Risk > Goal and lot. Test profile is Demo only. A goal never forces a trade or raises risk. Stop/target fills can differ.
+
+4.3.0: Close the old application and preferably close existing Demo positions before updating. Existing settings/verified order history are preserved. Legacy records without account-server identity remain archived. Use Analytics > Lab > Synthetic market for a no-broker simulation, or Tick Replay for Micro and Ultra. The target is not an expected return. Check trading and risk guards on Demo before use.

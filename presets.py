@@ -20,7 +20,7 @@ def effective(config, snapshot):
         raise ValueError("قيمة الحساب غير متاحة لحساب الحدود.")
     _,pct,day,dd,count,cool,stop,rr,hold=PROFILES[key]
     base=min(float(snapshot["balance"]),float(snapshot["equity"]))
-    resolved={**config,"strict_mode":True,"risk_equity_pct":pct,
+    resolved={**config,"profile_balance":base,"profile_demo":snapshot.get("demo") is True,"adaptive_deviation_active":False,"strict_mode":True,"risk_equity_pct":pct,
             "risk_budget":base*pct/100,"max_daily_loss":base*day/100,
             "max_drawdown_usd":base*dd/100,"max_loss_streak":3,
             "max_daily_trades":count,"cooldown_seconds":cool,"max_lot":.01,
@@ -38,7 +38,7 @@ def effective(config, snapshot):
         resolved.update(fixed_lot=float(lot),max_lot=float(lot),weekly_profit_limit=5*target,
                         max_weekly_loss=base*(.06 if key=="goal_test" else .03),max_floating_loss=base*(.03 if key=="goal_test" else .015),
                         profit_lock_start=min(target*.5,base*.01),profit_lock_fraction=.5,
-                        adaptive_confirmation=True)
+                        adaptive_confirmation=True,adaptive_deviation_active=snapshot.get("demo") is True and config.get("adaptive_deviation",True) is True)
     return resolved
 
 def entry_policy(config, market):

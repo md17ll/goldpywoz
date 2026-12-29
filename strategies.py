@@ -42,6 +42,21 @@ def decision_frame(school):return "M1" if school in SCALP_MODES+("AI_Autonomous"
 
 def requires_ai(school): return school in AI_MODES
 
+TICK_RULES=(ULTRA,"Micro")
+TICK_SCANNERS=TICK_RULES+("LocalAuto",)
+TICK_READERS=TICK_SCANNERS+("SmartAuto","SmartScalp","Hybrid")
+FRAME_SECONDS={"M1":60,"M5":300,"M15":900,"H1":3600}
+
+def route_signal(market,result,school):
+    """Use the chosen rule, not the UI mode, for frame and risk policy."""
+    candidate=result.get("candidate")
+    chosen=candidate if candidate in RULES else school
+    frame=decision_frame(chosen)
+    bar=market["candles"][frame][-1]["time"]
+    if chosen in TICK_RULES:
+        bar=int(market["quote_time"])//60*60
+    return {**market,"execution_bar":bar,"scalp":chosen in SCALP_MODES,"execution_rule":chosen}
+
 def signal(action,reason,school,ok=True,**extra):
     return {"action":action,"reason":reason,"ok":ok,"school":school,**extra}
 
@@ -71,6 +86,11 @@ def validate(data):
             if not all(math.isfinite(x) for x in (o,h,l,c,v,t)) or min(o,h,l,c)<=0 or v<0 or t<=previous or h<max(o,c,l) or l>min(o,c,h):
                 raise ValueError("بيانات شموع غير صالحة: "+key)
             previous=t
+        stamp=data.get("quote_time")
+        if stamp is not None:
+            duration=FRAME_SECONDS[key];age=float(stamp)-float(rows[-1]["time"])
+            if not math.isfinite(age) or age<duration-1 or age>2*duration+30:
+                raise ValueError("شمعة "+key+" قديمة أو غير مقفلة؛ انتظار بيانات حديثة.")
     if not atr(frames["M5"]): raise ValueError("لا يوجد قياس تذبذب صالح.")
     return frames
 
@@ -174,12 +194,13 @@ def evaluate(school,data,validated=None):
     elif school=="Micro":
         ticks=clean_ticks(data.get("ticks",[]),data.get("quote_msc",int(data.get("quote_time",0))*1000),8000)
         # Require genuine recent bid/ask changes, not simulated candle ticks.
-        if len(ticks)<6 or ticks[-1]["bid"]!=data.get("bid") or ticks[-1]["ask"]!=data.get("ask"):return signal("WAIT","نبضات سعر حديثة غير كافية.",school,source="local")
+        if len(ticks)<6 or data.get("quote_msc",int(data.get("quote_time",0))*1000)-ticks[-1]["time_msc"]>1500 or ticks[-1]["time_msc"]-ticks[-6]["time_msc"]<400 or ticks[-1]["bid"]!=data.get("bid") or ticks[-1]["ask"]!=data.get("ask"):return signal("WAIT","نبضات سعر حديثة غير كافية.",school,source="local")
         mids=[(x["bid"]+x["ask"])/2 for x in ticks[-8:]]
         steps=[b-a for a,b in zip(mids,mids[1:])]
         move=mids[-1]-mids[0]; spread=data["ask"]-data["bid"]
-        up=move>spread and sum(x>0 for x in steps)>=len(steps)-2 and trend(rows)==1
-        down=move < -spread and sum(x<0 for x in steps)>=len(steps)-2 and trend(rows)==-1
+        bid_move=ticks[-1]["bid"]-ticks[-min(8,len(ticks))]["bid"];ask_move=ticks[-1]["ask"]-ticks[-min(8,len(ticks))]["ask"]
+        up=move>spread and min(bid_move,ask_move)>0 and sum(x>0 for x in steps)>=len(steps)-2 and trend(rows)==1
+        down=move < -spread and max(bid_move,ask_move)<0 and sum(x<0 for x in steps)>=len(steps)-2 and trend(rows)==-1
         detail="اتجاه نبضات السعر مع اتجاه M1"
     elif school=="Momentum":
         strong=volume>0 and b["tick_volume"]>=1.3*volume and wide>0 and abs(body)>=.65*span and span>=1.2*wide
@@ -205,7 +226,7 @@ def evaluate(school,data,validated=None):
         up=a["close"]<a["open"] and bullish and b["open"]<=a["close"] and b["close"]>=a["open"] and t15==1
         down=a["close"]>a["open"] and bearish and b["open"]>=a["close"] and b["close"]<=a["open"] and t15==-1
         detail="ابتلاع سعري مع اتجاه M15"
-    if up==down: return signal("WAIT","لا توجد إشارة مكتملة وفق قواعد "+school+".",school,ok=True,source="local")
+    if up==down: return signal("WAIT","انتظار "+school+": "+detail+"؛ لم تكتمل الشروط.",school,ok=True,source="local")
     return signal("BUY" if up else "SELL",detail,school,source="local")
 
 def regime(market):
@@ -268,9 +289,12 @@ def local_auto(market,scores=None,adaptive=False):
 def strict_filter(result,market,config):
     if not result.get("ok") or result["action"]=="WAIT" or not config.get("strict_mode",False):return result
     frames=validate(market);state=regime(market);direction=1 if result["action"]=="BUY" else -1
-    spread=market.get("ask",0)-market.get("bid",0);vol=atr(frames["M1"])
+    spread=market.get("ask",0)-market.get("bid",0)
+    # Spread is measured against the actual rule horizon, not every M5 rule against M1.
+    chosen=result.get("candidate") or result.get("school") or config.get("school","ICT")
+    vol=atr(frames[decision_frame(chosen)])
     if state=="volatile":reason="حماية الدقة: تذبذب غير اعتيادي"
-    elif not vol or spread<0 or spread>vol*.25:reason="حماية الدقة: السبريد مرتفع نسبةً إلى ATR M1"
+    elif not vol or spread<0 or spread>vol*.25:reason="حماية الدقة: السبريد مرتفع نسبةً إلى ATR "+decision_frame(chosen)+""
     elif state=="trend" and trend(frames["M15"])!=direction:reason="حماية الدقة: اتجاه M15 معاكس"
     else:return {**result,"regime":state}
     return {**result,"action":"WAIT","rejected_action":result["action"],"reason":reason,"regime":state}
@@ -283,7 +307,10 @@ class StrategyEngine:
         except (ValueError,TypeError,KeyError,OverflowError) as exc:return signal("WAIT",str(exc),c.get("school","ICT"),False)
     def _decide(self,market,c,scores=None):
         school=c.get("school","ICT")
-        if school==ULTRA:return ultra_decide(market,c,trend,regime)
+        if school==ULTRA:
+            try:validate(market)
+            except (ValueError,TypeError,KeyError,OverflowError) as exc:return signal("WAIT",str(exc),school,False)
+            return ultra_decide(market,c,trend,regime)
         if school in RULES: return evaluate(school,market)
         if school=="LocalAuto":
             try:return local_auto(market,scores,adaptive=c.get("adaptive_confirmation",False) and not c.get("live_account",False))
@@ -310,5 +337,5 @@ class StrategyEngine:
             result=self.ai.analyze(compact,c)
             if not result.get("ok"): return {**result,"school":school,"source":"AI"}
             if result["action"]!=action: return signal("WAIT","الذكاء الاصطناعي لم يؤكد الإشارة المحلية.",school,source="hybrid",model=result.get("model"))
-            return signal(action,"توافق القواعد: "+", ".join(agree)+" | "+result["reason"],school,source="hybrid",model=result.get("model"))
+            return signal(action,"توافق القواعد: "+", ".join(agree)+" | "+result["reason"],school,source="hybrid",candidate=max(agree,key=lambda k:(scores or {}).get(k,0)),model=result.get("model"))
         return signal("WAIT","استراتيجية غير معروفة.",school,False)

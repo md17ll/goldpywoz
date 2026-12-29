@@ -3,7 +3,7 @@ from collections import Counter
 from shadow import ShadowWatch
 from mt5_connector import BridgeError
 from ai_engine import safe_text
-from strategies import StrategyEngine, requires_ai, CATALOG, SCALP_MODES, decision_frame
+from strategies import StrategyEngine, requires_ai, CATALOG, SCALP_MODES, decision_frame, TICK_SCANNERS, TICK_READERS, route_signal
 from lab import Paper
 from ultra import ULTRA,setup_valid
 from presets import effective
@@ -65,7 +65,7 @@ class Controller:
         except Exception:pass # Isolated research only; cannot stop execution.
     def effective(self,c,snapshot=None):
         if c.get("risk_preset","custom")=="custom":return dict(c)
-        try:return effective(c,snapshot or self.bridge.snapshot())
+        try:return effective(c,snapshot or self.bridge.risk_snapshot())
         except (ValueError,TypeError) as exc:raise BridgeError(str(exc)) from exc
     def train(self,automatic=False):
         if not self.bridge.connected or self.bridge.live:raise BridgeError("التدريب التكيفي على Demo فقط.")
@@ -238,7 +238,7 @@ class Controller:
                     return signal
             try:
                 c=self.effective(c)
-                market=self.bridge.market(ultra=True) if c.get("school")==ULTRA else self.bridge.market()
+                market=self.bridge.market(ultra=True) if c.get("school")==ULTRA else self.bridge.market(ticks=c.get("school") in TICK_READERS)
                 c={**c,"live_account":self.bridge.live}
             except BridgeError as exc:
                 if not automatic:raise
@@ -265,12 +265,12 @@ class Controller:
                     bar=live["time"]
                 market["execution_bar"]=bar
                 market["scalp"]=school in SCALP_MODES
-                key=(school,(market.get("quote_msc",bar),market.get("bid"),market.get("ask")) if school==ULTRA else bar)
+                key=(school,(market.get("quote_msc",bar),market.get("bid"),market.get("ask")) if school in TICK_SCANNERS else bar)
                 with self.lock:
                     if generation!=self.generation or self.stop_requested.is_set(): return self.last.copy()
                     if self.last_auto_bar==key: return self.last.copy()
                     self.last_auto_bar=key;self.decision_count+=1
-            scores=self.journal.scores(self.bridge.account_key())
+            scores=self.journal.scores(self.bridge.account_key(),self.bridge.identity)
             if not self.bridge.live and c.get("risk_preset") in ("adaptive","goal","goal_test") and c.get("school")=="LocalAuto":
                 report=self.journal.coach_report(self.bridge.identity)
                 if report.get("accepted") and report.get("profile")==c.get("risk_preset"):scores[report["accepted"]]=1e6
@@ -310,9 +310,7 @@ class Controller:
                             return self.enabled and not self.stop_requested.is_set() and generation==self.generation and time.monotonic()>=self.retry_after
                     if allowed():
                         try:
-                            if signal.get("candidate") and c.get("school")=="LocalAuto":
-                                market["execution_bar"]=market["candles"][decision_frame(signal["candidate"])][-1]["time"]
-                                market["scalp"]=signal["candidate"] in SCALP_MODES
+                            market=route_signal(market,signal,c.get("school","ICT"))
                             result=self.bridge.execute_demo(signal["action"],market,c,self.journal,allowed)
                             self.record_trade(result,signal,c)
                             self.note_entry("order",signal["action"]+" | "+str(result["volume"]))
@@ -327,7 +325,10 @@ class Controller:
                             with self.lock:self.last={**signal,"action":"WAIT","reason":str(exc),"rejected_action":signal["action"]}
                             if "Uncertain" in message or "not confirmed" in message or "Account changed" in message:
                                 self.pause(message)
-                            else:self.wait_reason(str(exc),5)
+                            else:
+                                if not requires_ai(c.get("school")) and ("السعر تغير قبل الإرسال" in str(exc) or "quote changed before send" in str(exc)):
+                                    with self.lock:self.last_auto_bar=None
+                                self.wait_reason(str(exc),1 if c.get("school") in TICK_SCANNERS else 5)
                         except Exception:
                             self.set_enabled(False)
                             message="Execution halted: unknown broker response; inspect MT5."
@@ -354,20 +355,22 @@ class Controller:
             with self.paper_lock: paper_active=self.paper.active
             if paper_active:
                 try:
-                    m=self.bridge.market()
+                    with self.paper_lock:paper_school=self.paper.config.get("school")
+                    m=self.bridge.market(ultra=paper_school==ULTRA,ticks=paper_school in TICK_READERS)
                     with self.paper_lock:self.paper.evaluate(m)
                 except Exception as exc:
                     with self.paper_lock:self.paper.reason=safe_text(str(exc),limit=200)
             try:
                 c=self.settings.snapshot()
-                if self.bridge.connected and not self.bridge.live and c.get("risk_preset") in ("adaptive","goal","goal_test") and c.get("coach_auto",True) and time.monotonic()>=self.coach_next:
+                if self.bridge.connected and not self.bridge.live and c.get("risk_preset") in ("adaptive","goal","goal_test") and c.get("school")=="LocalAuto" and c.get("coach_auto",True) and time.monotonic()>=self.coach_next:
                     report=self.journal.coach_report(self.bridge.identity)
                     if report.get("profile")!=c.get("risk_preset") or time.time()-report.get("ts",0)>=86400:
-                        if not self.bridge.snapshot()["positions"]:self.train(True)
+                        if not self.status()[0] or c.get("risk_preset")=="adaptive":
+                            if not self.bridge.snapshot()["positions"]:self.train(True)
                     else:self.coach_next=time.monotonic()+3600
                 delay=max(5,min(3600,int(c["interval"])))
                 if c.get("school") in SCALP_MODES:delay=min(delay,5)
-                if c.get("school")==ULTRA and self.status()[0]:delay=1
+                if c.get("school") in (ULTRA,"Micro") and self.status()[0]:delay=1
             except (TypeError, ValueError): delay=60
             self.wake.wait(min(delay,3) if not self.bridge.connected else delay)
             self.wake.clear()
@@ -375,12 +378,12 @@ class Controller:
         self.last_execution=result.copy()
         school=signal.get("candidate") or signal.get("school") or config.get("school","Manual")
         policy=result.get("policy") or {k:config.get(k,0) for k in ("scalp_profit_usd","max_hold_seconds","exit_fee_buffer_usd","break_even_usd","trailing_start_usd","trailing_distance","max_deviation_points")}
-        details={"engine":config.get("school","Manual") if signal.get("school")!="Manual" else "Manual","source":"ai" if requires_ai(config.get("school")) and signal.get("school")!="Manual" else "local","policy":policy,"direction":signal["action"],"identity":self.bridge.identity,"risk_preset":config.get("risk_preset","custom"),"quality":signal.get("quality"),"reason":signal.get("reason","")[:500],"entry":result["price"],"sl":result["sl"],"tp":result["tp"],"volume":result["volume"],"regime":signal.get("regime"),"latency_ms":result.get("latency_ms"),"slippage":result.get("slippage"),"risk_estimate":result.get("risk_estimate"),"filled_risk_estimate":result.get("filled_risk_estimate"),"safety_warning":result.get("safety_warning"),"reward_estimate":result.get("reward_estimate")}
+        details={"engine":config.get("school","Manual") if signal.get("school")!="Manual" else "Manual","source":"ai" if requires_ai(config.get("school")) and signal.get("school")!="Manual" else "local","policy":policy,"direction":signal["action"],"identity":self.bridge.identity,"risk_preset":config.get("risk_preset","custom"),"quality":signal.get("quality"),"reason":signal.get("reason","")[:500],"entry":result["price"],"sl":result["sl"],"tp":result["tp"],"volume":result["volume"],"regime":signal.get("regime"),"latency_ms":result.get("latency_ms"),"slippage":result.get("slippage"),"deviation_points":result.get("deviation_points"),"deviation_cap":result.get("deviation_cap"),"engine_version":"4.3","risk_estimate":result.get("risk_estimate"),"filled_risk_estimate":result.get("filled_risk_estimate"),"safety_warning":result.get("safety_warning"),"reward_estimate":result.get("reward_estimate")}
         if school==ULTRA:details.update({k:signal.get(k) for k in ("tick_count","tick_move","tick_efficiency","ultra_distance")})
         if result.get("position"):self.journal.record_entry(result["account"],result["position"],school,details)
         else:self.journal.add("WARN","Broker confirmed order but position identity not yet available; broker SL/TP remain, no software-managed exit.")
         point=result.get("point")
-        if point and result.get("slippage",0)>config.get("max_deviation_points",10)*point+1e-8:
+        if point and result.get("slippage",0)>result.get("deviation_points",config.get("max_deviation_points",10))*point+1e-8:
             self.wait_reason("انزلاق مرتفع؛ انتظار 120 ثانية ومراقبة الصفقة.",120)
             self.journal.add("WARN",self.state_reason)
     def manual_trade(self,action,lot=0):

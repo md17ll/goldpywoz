@@ -4,7 +4,8 @@ No model/API requests, no broker sends, no changes to risk settings.
 import time, math
 from lab import backtest
 
-CANDIDATES=("Classic","Reversal","Range","Scalping","Momentum","SMC","ICT","Breakout")
+from strategies import RULES
+CANDIDATES=tuple(k for k in RULES if k!="Micro")
 
 def viable(stats,min_trades):
     return stats["trades"]>=min_trades and stats["net"]>0 and stats["drawdown"]<=stats["net"]*2
@@ -24,7 +25,7 @@ def calibrate(frames,config,contract,progress=lambda _:None,cancel=lambda:False)
     accepted=chosen["school"] if chosen and viable(chosen["forward"],6) else None
     return {"ts":int(time.time()),"bars":len(frames["M1"]),"reports":reports,
             "candidate":chosen["school"] if chosen else None,"accepted":accepted,
-            "method":"50% تدريب / 25% تحقق / 25% اختبار نهائي؛ شموع M1، تكاليف تقديرية، أولوية SL عند الالتباس. لا تيك تاريخي أو أخبار أو وقف متحرك."}
+            "method":"50% تدريب / 25% تحقق / 25% اختبار نهائي؛ شموع M1، تكاليف تقديرية، أولوية SL عند الالتباس. الوقف المتحرك عبر الإغلاق؛ لا تيك تاريخي، والتقويم يحتاج تغطية للفترة."}
 
 def losses_by_school(rows):
     """Only confirmed closed positions. Filter persistently negative cohorts, not one loss."""

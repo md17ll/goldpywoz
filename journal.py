@@ -19,6 +19,27 @@ class Journal:
                 self.db.execute("ALTER TABLE paper_results ADD COLUMN account TEXT NOT NULL DEFAULT 'legacy'")
             self.db.execute("CREATE TABLE IF NOT EXISTS coach_reports (account TEXT PRIMARY KEY, report TEXT NOT NULL)")
             self.db.execute("CREATE TABLE IF NOT EXISTS pending_send (account TEXT PRIMARY KEY, ts INTEGER)")
+    @staticmethod
+    def legacy_key(account):
+        key=str(account)
+        return key.rsplit("|",1)[-1] if key.startswith("DEMO|") else key
+    def migrate_identity(self,identity):
+        """Move only verifiably owned legacy rows; never guess a server."""
+        legacy=self.legacy_key(identity)
+        if legacy==identity:return
+        with self.lock,self.db:
+            rows=list(self.db.execute("SELECT position,details FROM trade_memory WHERE account=?",(legacy,)))
+            for pos,raw in rows:
+                try:owner=json.loads(raw).get("identity")
+                except (ValueError,TypeError):continue
+                if owner==identity:
+                    moved=self.db.execute("UPDATE OR IGNORE trade_memory SET account=? WHERE account=? AND position=?",(identity,legacy,pos)).rowcount
+                    if moved:
+                        self.db.execute("UPDATE OR IGNORE close_attempts SET account=? WHERE account=? AND position=?",(identity,legacy,pos))
+    def review_pending(self,account):
+        """Explicit acknowledgement only; legacy uncertainty cannot be server-attributed."""
+        with self.lock,self.db:
+            self.db.execute("DELETE FROM pending_send WHERE account IN (?,?)",(str(account),self.legacy_key(account)))
     def coach_report(self,account):
         with self.lock:
             row=self.db.execute("SELECT report FROM coach_reports WHERE account=?",(str(account),)).fetchone()
@@ -37,10 +58,10 @@ class Journal:
             result.append({"school":k,"net":v,"risk_estimate":details.get("filled_risk_estimate") or details.get("risk_estimate")})
         return result
     def pending_send(self,account):
-        with self.lock:return self.db.execute("SELECT 1 FROM pending_send WHERE account=?",(str(account),)).fetchone() is not None
+        with self.lock:return self.db.execute("SELECT 1 FROM pending_send WHERE account IN (?,?)",(str(account),self.legacy_key(account))).fetchone() is not None
     def mark_send(self,account):
         with self.lock,self.db:
-            return self.db.execute("INSERT OR IGNORE INTO pending_send VALUES(?,?)",(str(account),int(time.time()))).rowcount==1
+            return self.db.execute("INSERT OR IGNORE INTO pending_send SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM pending_send WHERE account IN (?,?))",(str(account),int(time.time()),str(account),self.legacy_key(account))).rowcount==1
     def clear_send(self,account):
         with self.lock,self.db:self.db.execute("DELETE FROM pending_send WHERE account=?",(str(account),))
     def record_entry(self,account,position,school,details):
@@ -76,11 +97,17 @@ class Journal:
                 for pid,school,details in self.db.execute(query,(str(account),*part)):
                     result[pid]=(school,json.loads(details).get("direction","—"))
             return result
-    def scores(self,account):
-        return {r["school"]:r["average"] for r in self.learning_stats(account) if r["count"]>=20}
+    def scores(self,account,identity=None):
+        if identity is None:return {r["school"]:r["average"] for r in self.learning_stats(account) if r["count"]>=20}
+        groups={}
+        for r in self.coach_outcomes(account,identity):
+            v=r.get("risk_estimate")
+            if isinstance(v,(float,int)) and v>0:groups.setdefault(r["school"],[]).append(r["net"]/v)
+        # Compare risk-normalized returns rather than different lot sizes.
+        return {k:sum(v[-40:])/len(v[-40:]) for k,v in groups.items() if len(v)>=20}
     def reserve_close(self,account,position):
         with self.lock,self.db:
-            return self.db.execute("INSERT OR IGNORE INTO close_attempts VALUES(?,?,?)",(str(account),int(position),int(time.time()))).rowcount==1
+            return self.db.execute("INSERT OR IGNORE INTO close_attempts SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM close_attempts WHERE account IN (?,?) AND position=?)",(str(account),int(position),int(time.time()),str(account),self.legacy_key(account),int(position))).rowcount==1
     def reserve_ai(self,limit=0):
         day=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
         with self.lock,self.db:
@@ -127,3 +154,19 @@ class Journal:
         with self.lock, self.db:
             cursor = self.db.execute("INSERT OR IGNORE INTO attempts VALUES (?,?)",(str(account),int(bar)))
             return cursor.rowcount == 1
+
+
+    def reserve_submission(self,account,bar):
+        """One transaction after all checks; before the potentially uncertain API call."""
+        account=str(account)
+        with self.lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                if self.db.execute("SELECT 1 FROM pending_send WHERE account IN (?,?)",(account,self.legacy_key(account))).fetchone():
+                    self.db.rollback();return "pending"
+                if not self.db.execute("INSERT OR IGNORE INTO attempts SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM attempts WHERE account IN (?,?) AND bar=?)",(account,int(bar),account,self.legacy_key(account),int(bar))).rowcount:
+                    self.db.rollback();return "candle"
+                self.db.execute("INSERT INTO pending_send VALUES (?,?)",(account,int(time.time())))
+                self.db.commit();return "ok"
+            except BaseException:
+                self.db.rollback();raise

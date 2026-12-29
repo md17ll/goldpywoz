@@ -48,7 +48,8 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(self.api.calls,0)
     def test_independent_target(self):
         self.api.pos=[self.own()]
-        self.j.record_entry("123",90,"Scalping",{"policy":{"scalp_profit_usd":1}})
+        self.j.record_entry("123",90,"Scalping",{"identity":self.bridge.identity,"policy":{"scalp_profit_usd":1}})
+        self.j.migrate_identity(self.bridge.identity)
         with patch.object(self.bridge,"deal_costs",return_value=0):
             self.ctl.manage_once()
         self.assertEqual(self.api.calls,1)
@@ -80,8 +81,8 @@ class Upgrade(unittest.TestCase):
         base=1000000
         frames={}
         for name,dur in (("M1",60),("M5",300),("M15",900),("H1",3600)):
-            frames[name]=[{"time":base+i*dur,"open":2000,"high":2010,"low":1990,"close":2000,"tick_volume":10} for i in range(3000 if name=="M1" else 400)]
-        def signal(m,school):
+            frames[name]=[{"time":base-60*dur+i*dur,"open":2000,"high":2010,"low":1990,"close":2000,"tick_volume":10} for i in range(3000 if name=="M1" else 400)]
+        def signal(m,school,config=None):
             self.assertTrue(all(r[-1]["time"]<m["quote_time"] for r in m["candles"].values()))
             return {"ok":True,"action":"BUY"}
         contract={"size":100,"min":.01,"max":10,"step":.01,"point":.01,"digits":2,"stops":10}

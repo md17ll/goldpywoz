@@ -20,7 +20,7 @@ DEFAULTS = {"owner_id": "", "telegram_token": "", "openrouter_key": "",
             "ai_low_reasoning": True, "ai_strict_json": False, "fallback_model": "",
             "chart_frame": "M5", "paper_fee_usd": 0.0,
             "max_daily_ai_calls": 0, "remote_demo_enabled": False, "max_lot": 0.01, "max_spread": 0.5, "interval": 60}
-DEFAULTS.update(risk_preset="custom",coach_auto=True,chart_count=48,overlay=True,chart_offset=0,days=3,spread=0.5,slippage=0.0,manual_lot=0.0,
+DEFAULTS.update(risk_preset="custom",adaptive_deviation=True,lab_virtual_balance=100.0,coach_auto=True,chart_count=48,overlay=True,chart_offset=0,days=3,spread=0.5,slippage=0.0,manual_lot=0.0,
                 auto_connect=False,auto_telegram=False,restore_demo=False,window_size="",last_page="Overview",last_profile="",profiles={},bookmarks={},resume_id="",workspace_mode="")
 GLOBAL={"profiles","last_profile","bookmarks","auto_connect","auto_telegram","terminal_path","telegram_token","openrouter_key","owner_id","window_size","last_page","resume_id","workspace_mode"}
 LOCAL=set(DEFAULTS)-GLOBAL

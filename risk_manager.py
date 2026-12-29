@@ -81,3 +81,52 @@ def strict_volume(config,budget,loss_per_lot,reward_per_lot,minimum,maximum,step
     if fast>0:reward=min(reward,fast)
     if not positive(reward) or reward+1e-8<ratio*risk:return None
     return lot,risk,reward
+
+
+def strict_order_plan(c, budget, price, sl, tp, info, profit, desired=0, equity=None, fee=None, min_deviation=0):
+    """Same monetary estimator for broker preflight and offline replay.
+
+    profit(volume, price_from, price_to) must be a signed P/L calculation.
+    Adaptive mode ONLY tightens the requested deviation on an opt-in demo
+    profile; it does not change stops, lot, reward/risk or loss ceiling.
+    """
+    direction=1 if tp>price else -1
+    max_points=int(c.get("max_deviation_points",10))
+    reserve=c.get("exit_fee_buffer_usd",0) if fee is None else fee
+    step=info["point"]
+    if (not positive(step) or not 0<=min_deviation<=max_points or
+        not math.isfinite(reserve) or reserve<0):
+        return None,{"reason":"مواصفات التكلفة أو الانحراف غير صالحة."}
+    cache={}
+    def at(points):
+        if points in cache:return cache[points]
+        d=points*step;entry=price+direction*d;stop=sl-direction*d;target=tp-direction*d
+        loss=profit(1.,entry,stop);reward=profit(1.,entry,target)
+        if loss is None or reward is None or not math.isfinite(loss) or not math.isfinite(reward) or loss>=0 or reward<=0:
+            cache[points]=(None,{"reason":"تعذر حساب تقدير المخاطرة والعائد.","deviation_points":points})
+            return cache[points]
+        proposed=desired or info["min"]
+        risk=abs(loss)*proposed+reserve;potential=reward*proposed-reserve
+        if c.get("scalp_profit_usd",0)>0:potential=min(potential,c["scalp_profit_usd"])
+        detail={"risk":risk,"reward":potential,"budget":budget,"ratio":c.get("min_reward_risk",1.),"deviation_points":points}
+        detail["reason"]=f"حماية الدقة: مخاطرة اللوت {proposed:g} بعد الاحتياط {risk:.2f} USD / سقف {budget:.2f}؛ العائد {potential:.2f} / المطلوب {risk*detail['ratio']:.2f} USD."
+        plan=strict_volume(c,budget,abs(loss),reward,info["min"],info["max"],info["step"],c["max_lot"],equity,fee=reserve,desired=desired)
+        cache[points]=({"volume":plan[0],"risk":plan[1],"reward":plan[2],"deviation_points":points,"worst_stop":stop} if plan else None,detail)
+        return cache[points]
+    result,detail=at(max_points)
+    if result or not c.get("adaptive_deviation_active",False):return result,detail
+    # Positive configured cap: leave at least one broker point unless user chose zero.
+    low=max(min_deviation,1 if max_points>0 else 0)
+    if low>=max_points:return result,detail
+    result,minimum=at(low)
+    if not result:return None,{**minimum,"reason":minimum["reason"]+" حتى بأضيق انحراف تجريبي مسموح."}
+    best=result;lo=low;hi=max_points
+    # For USD-denominated gold, increasing adverse price deviation cannot
+    # improve the signed loss/reward ratios. Never assume a feasible result:
+    # each retained point was evaluated explicitly.
+    while hi-lo>1:
+        mid=(lo+hi)//2
+        trial,_=at(mid)
+        if trial:lo=mid;best=trial
+        else:hi=mid
+    return best,cache[lo][1]
