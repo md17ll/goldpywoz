@@ -1,4 +1,4 @@
-# Gold AI Bridge 4.3.0 · Windows x64
+# Gold AI Bridge 4.4.0 · Windows x64
 
 This build can execute real XAUUSDm orders. Verify the MT5 account and server before authorizing. The same dashboard follows the account connected in MT5, one at a time. A new live profile has no risk budget. Enable locally by typing the account number and separately starting or confirming an order. Live permission is session-only. Telegram cannot enable live execution. A manual stop stops entries only. Locking live disables local exit management as well. Monitor existing positions in MT5.
 
@@ -138,3 +138,6 @@ python -m unittest discover -s tests -v
 - DEMO journal keys now use account type, server and login. Old records with verified identity migrate on connection; ambiguous legacy records remain archived, not assigned to a guessed account. Old unresolved order locks remain conservative until explicitly reviewed. Close old open positions before updating if their historical identities cannot be verified; broker SL/TP remain in place.
 - UI layout unchanged; chart polling uses a short lock wait, preserves a recent valid update and displays closed-candle status when live quotes are unavailable. Fewer unnecessary tick/history reads. Actual latency depends on the laptop, broker and connection.
 - No live broker orders were used in automated checks. Start with Demo, inspect risk counters and test results. A profit target is a stop condition, not a financial forecast.
+
+## 4.4.0 — adaptive shadow research
+Optional Analytics > Live training: independent Demo-only virtual accounts per local entrance rule, 60/300-second fixed research exits and base/stress approximate execution costs. Recent closed outcomes weighted by age and regime; positive scores are research-only and cannot authorize orders. Starting/stopping the trainer does not start/stop trading. Local SQLite records survive restart; incomplete positions are marked aborted, not priced fictitiously. Same verified Demo profile auto-resumes if enabled. No OpenRouter; no losing research model is deployed.

@@ -500,6 +500,44 @@ class GoldMT5Connector:
             self._account();t=self.api.symbol_info_tick(SYMBOL)
             if not t or not positive(t.bid) or not positive(t.ask) or t.ask<t.bid or not 0<=time.time()-t.time<=10:raise BridgeError("Stale quote.")
             return {"bid":float(t.bid),"ask":float(t.ask),"time":int(t.time)}
+    def training_packet(self,identity,cursor,scan=False):
+        """Bounded read-only DEMO feed. Skip busy MT5 lock; do not queue training behind orders."""
+        if not self.lock.acquire(blocking=False):return None
+        try:
+            a,_=self._account()
+            if self.live or self.identity!=identity or a.trade_mode!=self.api.ACCOUNT_TRADE_MODE_DEMO:
+                raise BridgeError("Shadow training requires the same verified DEMO account.")
+            market=self.market(ultra=True,ticks=True) if scan else None
+            if market:
+                stamp=int(market["quote_msc"]);bid=market["bid"];ask=market["ask"]
+            else:
+                q=self.api.symbol_info_tick(SYMBOL)
+                if not q:raise BridgeError("Training quote unavailable.")
+                stamp=int(getattr(q,"time_msc",int(q.time)*1000));bid=float(q.bid);ask=float(q.ask)
+            if not positive(bid) or not positive(ask) or ask<bid or not -1000<=time.time()*1000-stamp<=5000:
+                raise BridgeError("Training quote stale.")
+            if cursor and stamp<cursor:raise BridgeError("Training quote time regressed.")
+            end={"time_msc":stamp,"bid":bid,"ask":ask}
+            if not cursor or stamp-cursor>5000:return {"gap":bool(cursor),"ticks":[end],"market":market}
+            if stamp==cursor:return {"gap":False,"ticks":[],"market":market}
+            if not hasattr(self.api,"copy_ticks_range") or not hasattr(self.api,"COPY_TICKS_INFO"):
+                raise BridgeError("Training requires MT5 quote history.")
+            start=datetime.datetime.fromtimestamp(cursor/1000,datetime.timezone.utc)
+            until=datetime.datetime.fromtimestamp(stamp/1000,datetime.timezone.utc)
+            raw=self.api.copy_ticks_range(SYMBOL,start,until,self.api.COPY_TICKS_INFO)
+            if raw is None or len(raw)>2048:return {"gap":True,"ticks":[end],"market":market}
+            ticks=[]
+            for row in raw:
+                ts=int(row["time_msc"]);b=float(row["bid"]);a=float(row["ask"])
+                if not cursor<ts<=stamp:continue
+                if not positive(b) or not positive(a) or a<b:return {"gap":True,"ticks":[end],"market":market}
+                if ticks and ts<ticks[-1]["time_msc"]:return {"gap":True,"ticks":[end],"market":market}
+                ticks.append({"time_msc":ts,"bid":b,"ask":a})
+            if not ticks or ticks[-1]!=end:
+                # A missing endpoint cannot establish complete stop/target ordering.
+                return {"gap":True,"ticks":[end],"market":market}
+            return {"gap":False,"ticks":ticks,"market":market}
+        finally:self.lock.release()
     def contract(self):
         with self.lock:
             self._account();i=self.api.symbol_info(SYMBOL)

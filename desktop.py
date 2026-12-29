@@ -23,7 +23,7 @@ from synthetic_market import run as synthetic_run
 from market_guard import read_calendar
 from diagnostics import system_report, report_text, key_summary, model_summary
 
-VERSION="4.3.0"
+VERSION="4.4.0"
 BG="#0b1018"; PANEL="#121b28"; CARD="#172333"; EDGE="#26374a"
 TEXT="#eaf0f6"; MUTED="#94a7ba"; GREEN="#36d6a0"; RED="#ff7385"; GOLD="#eac789"
 FRAMES=("M1","M5","M15","M30","H1","H4")
@@ -243,7 +243,7 @@ class Terminal(W.QMainWindow):
         self.shortcut("F11",self.fullscreen);self.shortcut("Escape",lambda:self.showNormal() if self.isFullScreen() else None)
         self.shortcut("Ctrl+Q",self.request_exit)
         if not testing:
-            threading.Thread(target=self.controller.run,daemon=True).start();threading.Thread(target=self.controller.run_monitor,daemon=True).start()
+            threading.Thread(target=self.controller.run,daemon=True).start();threading.Thread(target=self.controller.run_monitor,daemon=True).start();self.controller.trainer.start_worker()
             self.timer=C.QTimer(self);self.timer.timeout.connect(self.pump);self.timer.start(80)
             self.live_timer=C.QTimer(self);self.live_timer.timeout.connect(self.poll_live);self.live_timer.start(350)
             self.poll_timer=C.QTimer(self);self.poll_timer.timeout.connect(self.poll);self.poll_timer.start(1000)
@@ -631,7 +631,30 @@ class Terminal(W.QMainWindow):
         self.coach_note=label("لا توجد نتائج تدريب للحساب","muted",True);co.addWidget(self.coach_note)
         self.coach_table=table(["الاستراتيجية","تدريب (صافي)","تحقق (صافي)","اختبار مستقل","نتائج فعلية","تجاوزات تقديرية","حالة"]);co.addWidget(self.coach_table,1)
         cl.addWidget(card,1)
-        return self.tabbed([("نتائج التداول",st),("مختبر ومحاكاة",lab),("التدريب والتعلم",cw)])
+        # Separate, read-only shadow training with persistent account-scoped results.
+        tw=W.QWidget();tl=vl(tw,9);tf,tr=self.card("التدريب المباشر · Shadow","تدريب افتراضي فقط، لا أوامر MT5 ولا OpenRouter. كل قاعدة لها حساب افتراضي مستقل واختبار عادي وضغط؛ الأرقام لا تُجمع كرصيد واحد.")
+        rr=hl();self.training_state=label("بانتظار الحساب التجريبي","accent",True);rr.addWidget(self.training_state,1)
+        rr.addWidget(self.help_button("التعلم التكيفي","اختبار قواعد الدخول المحلية مع خروج 60 / 300 ثانية. وزن النتائج المغلقة الحديثة أعلى؛ تقييم حالة السوق والعينة والربح بعد التكاليف العادية والمشددة. الانقطاعات تلغي الصفقات غير المكتملة دون افتراض سعر خروج. لا يعتمد أي نموذج للتنفيذ الحقيقي."))
+        tr.addLayout(rr)
+        vals=hl();vals.addWidget(label("لوت المحاكاة"));self.training_lot=W.QLineEdit(str(self.config.get("training_lot",.01)));self.training_lot.setMaximumWidth(110);vals.addWidget(self.training_lot)
+        vals.addWidget(label("رصيد افتراضي USD"));self.training_balance=W.QLineEdit(str(self.config.get("training_balance",100.)));self.training_balance.setMaximumWidth(135);vals.addWidget(self.training_balance);vals.addStretch(1);tr.addLayout(vals)
+        bb=hl();self.training_start=button("▶ تشغيل التدريب",lambda:self.toggle_training(True),"primary");self.training_stop=button("■ إيقاف التدريب",lambda:self.toggle_training(False),"secondary")
+        bb.addWidget(self.training_start);bb.addWidget(self.training_stop);tr.addLayout(bb)
+        self.training_info=label("النتائج تحفظ تلقائياً؛ لا تغيير لإعدادات اللوت الحقيقي.","muted",True);tr.addWidget(self.training_info)
+        self.training_table=table(["القاعدة والخروج","عدد / ربح / خسارة","فوز %","صافي عادي $","ضغط: عدد / صافي $","تقييم تكيفي","الحالة"])
+        self.training_table.setMinimumHeight(190);tr.addWidget(self.training_table,1);tl.addWidget(tf,1)
+        return self.tabbed([("نتائج التداول",st),("مختبر ومحاكاة",lab),("التدريب والتعلم",cw),("تدريب مباشر",tw)])
+    def toggle_training(self,enabled):
+        if not self.verified() or self.mode!="DEMO":self.toast("التدريب المباشر لحساب Demo متصل فقط",True);return
+        identity=self.bridge.identity
+        try:
+            lot=float(self.training_lot.text());balance=float(self.training_balance.text())
+            if enabled and (not math.isfinite(lot) or not math.isfinite(balance) or lot<=0 or balance<=0):raise ValueError()
+        except ValueError:
+            if enabled:self.toast("أدخل لوت ورصيد افتراضي صالحين",True);return
+            lot=balance=None
+        self.submit("حفظ وضع التدريب",lambda:self.controller.configure_training(enabled,lot,balance,identity),lambda _:self.toast("التدريب في الخلفية" if enabled else "تم إيقاف التدريب"))
+
     def train_coach(self):
         if not self.verified() or self.mode!="DEMO":self.toast("التدريب على حساب تجريبي متصل فقط",True);return
         if self.lab_running:self.toast("اختبار محلي قيد التنفيذ");return
@@ -894,6 +917,17 @@ class Terminal(W.QMainWindow):
             self.coach_button.setEnabled(bool(s) and self.mode=="DEMO" and not self.controller.coach_lock.locked() and not self.lab_running and not self.busy)
             self.coach_auto.setEnabled(bool(s) and self.mode=="DEMO" and not self.busy)
             self.coach_auto.setChecked(bool(c.get("coach_auto",True)))
+            shadow=self.controller.trainer.status(s["identity"] if s and self.mode=="DEMO" else "")
+            running=bool(c.get("training_enabled",False) and s and self.mode=="DEMO")
+            self.training_start.setEnabled(bool(s) and self.mode=="DEMO" and not self.busy and not running)
+            self.training_stop.setEnabled(bool(s) and self.mode=="DEMO" and not self.busy and running)
+            self.training_lot.setEnabled(not running and self.mode=="DEMO")
+            self.training_balance.setEnabled(not running and self.mode=="DEMO")
+            self.training_state.setText(shadow["state"] if self.mode=="DEMO" else "متاح في Demo فقط")
+            d=shadow.get("skips",{})
+            aborted=sum(r["base"]["aborted"]+r["stress"]["aborted"] for r in shadow.get("rows",[]))
+            self.training_info.setText(f"السوق: {shadow.get('context','—')}  |  فحص {shadow.get('scans',0)}  |  محاكاة مفتوحة {shadow.get('open',0)}  |  رفض مخاطرة {d.get('risk',0)}  |  غير مكتملة {aborted}\nمرشح للمراجعة: {shadow.get('best') or 'لا يوجد'}  •  اللوت مستقل عن الحقيقي؛ لا تنفيذ صفقات.")
+            rows(self.training_table,[(r["name"],f"{r['base']['count']} / {r['base']['wins']} / {r['base']['losses']}",f"{100*r['base']['wins']/r['base']['count']:.1f}%" if r["base"]["count"] else "—",f"{r['base']['net']:+.2f}",f"{r['stress']['count']} / {r['stress']['net']:+.2f}",f"{r['score']:+.3f}" if r["score"] is not None else "—",r["state"]) for r in shadow.get("rows",[])])
             report=self.coach_report
             self.coach_note.setText(f"{report.get('bars',0)} شمعة M1 · المرشح المقبول: {report.get('accepted') or 'لا يوجد'}\n{report.get('method','لا توجد نتائج تدريب لهذا الحساب')}")
             def brief(x):return f"{x['trades']} | {x['net']:+.2f}"
@@ -1304,7 +1338,10 @@ def ui_test(path,app):
                             elif page=="Analytics":
                                 tabs=window.page_widgets[page];tabs.setCurrentIndex(2);app.processEvents()
                                 assert window.coach_table.height()>150
-                                window.grab().save(str(preview/f"{mode.lower()}-coach.png"));tabs.setCurrentIndex(0)
+                                window.grab().save(str(preview/f"{mode.lower()}-coach.png"));tabs.setCurrentIndex(3);app.processEvents()
+                                assert window.training_table.height()>150
+                                assert window.training_start.isEnabled()==(mode=="DEMO")
+                                window.grab().save(str(preview/f"{mode.lower()}-training.png"));tabs.setCurrentIndex(0)
                 assert not window.bridge.permit
             window.showFullScreen();app.processEvents();assert window.isFullScreen()
             window.showNormal();app.processEvents()

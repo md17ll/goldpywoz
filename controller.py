@@ -1,6 +1,7 @@
 import threading, time
 from collections import Counter
 from shadow import ShadowWatch
+from adaptive_trainer import AdaptiveTrainer, settings_for
 from mt5_connector import BridgeError
 from ai_engine import safe_text
 from strategies import StrategyEngine, requires_ai, CATALOG, SCALP_MODES, decision_frame, TICK_SCANNERS, TICK_READERS, route_signal
@@ -36,11 +37,28 @@ class Controller:
         self.last_scan=0;self.scan_count=0;self.decision_count=0
         self.last={"action":"WAIT","reason":"المحرك متوقف حتى يتم تشغيل Demo","ok":False}
         self.stop_event=threading.Event()
+        self.trainer=AdaptiveTrainer(self.bridge,self.settings,self.journal,self.stop_event)
         self.notify=lambda _:None
         self.coach_lock=threading.Lock()
         self.coach_status="لم يبدأ التدريب"
         self.coach_next=0.
         self.coach_thread=None
+    def configure_training(self,enabled,lot=None,balance=None,identity=None):
+        # Do not call apply_settings/configure: research must not invalidate or start orders.
+        with self.config_lock:
+            if enabled:
+                if not self.bridge.connected or self.bridge.live or self.bridge.identity!=identity or not str(identity).startswith("DEMO|"):
+                    raise BridgeError("اربط الحساب التجريبي نفسه أولاً")
+                c=self.settings.snapshot()
+                if c.get("last_profile")!=identity:raise BridgeError("تغير حساب التدريب")
+                ct=self.bridge.contract()
+                settings_for(float(lot),float(balance),ct,float(c.get("paper_fee_usd",0)))
+                self.settings.save({"training_enabled":True,"training_lot":float(lot),"training_balance":float(balance)})
+            else:
+                c=self.settings.snapshot()
+                if c.get("last_profile")!=identity:raise BridgeError("تغير حساب التدريب")
+                self.settings.save({"training_enabled":False})
+        return enabled
     def note_entry(self,stage,reason):
         reason=safe_text(str(reason),limit=240)
         with self.lock:
