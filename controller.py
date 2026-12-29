@@ -1,4 +1,6 @@
 import threading, time
+from collections import Counter
+from shadow import ShadowWatch
 from mt5_connector import BridgeError
 from ai_engine import safe_text
 from strategies import StrategyEngine, requires_ai, CATALOG, SCALP_MODES, decision_frame
@@ -15,6 +17,8 @@ class Controller:
         self.ai.guard=self.journal.reserve_ai
         self.paper=Paper(journal)
         self.paper_lock=threading.RLock()
+        self.shadow=ShadowWatch(journal);self.shadow_lock=threading.RLock();self.shadow_summary={};self.shadow_at=0.
+        self.entry_stats=Counter();self.entry_identity="";self.entry_last="";self.entry_log_at=0.;self.entry_stage="";self.risk_probe="";self.probe_at=0.
         self.soft_failures=0
         self.retry_after=0.0
         self.managed_cache={};self.close_blocked=set();self.close_retry={};self.stop_update={};self.monitor_status="متوقف"
@@ -36,6 +40,28 @@ class Controller:
         self.coach_status="لم يبدأ التدريب"
         self.coach_next=0.
         self.coach_thread=None
+    def note_entry(self,stage,reason):
+        reason=safe_text(str(reason),limit=240)
+        with self.lock:
+            identity=self.bridge.identity
+            if identity!=self.entry_identity:
+                self.entry_identity=identity;self.entry_stats.clear();self.entry_last="";self.entry_log_at=0.;self.risk_probe="";self.probe_at=0.;self.shadow_summary={};self.shadow_at=0.
+            self.entry_stats[stage]+=1
+            now=time.monotonic();changed=self.entry_last!=reason or self.entry_stage!=stage;log=(self.entry_last!=reason or self.entry_stage!=stage or now-self.entry_log_at>=60)
+            self.entry_last=reason;self.entry_stage=stage
+            if log:self.entry_log_at=now
+        if log and stage not in ("order",):self.journal.add("GATE",stage+" | "+reason)
+        if changed and stage=="gate" and ("threshold reached" in reason or "guard reached" in reason):self._alert("حماية الدخول: "+reason)
+    def entry_report(self):
+        with self.lock:
+            if self.entry_identity!=self.bridge.identity:return {"counts":{},"reason":"—","stage":"—","probe":""}
+            return {"counts":dict(self.entry_stats),"reason":self.entry_last,"stage":self.entry_stage,"probe":self.risk_probe}
+    def shadow_offer(self,signal,market,c):
+        if self.bridge.live or not signal.get("rejected_action",signal.get("action")) in ("BUY","SELL"):return
+        try:
+            contract=self.bridge.contract();identity=self.bridge.identity
+            with self.shadow_lock:self.shadow.observe(identity,signal,market,c,contract)
+        except Exception:pass # Isolated research only; cannot stop execution.
     def effective(self,c,snapshot=None):
         if c.get("risk_preset","custom")=="custom":return dict(c)
         try:return effective(c,snapshot or self.bridge.snapshot())
@@ -71,16 +97,20 @@ class Controller:
             finally:self.coach_lock.release()
         self.coach_thread=threading.Thread(target=work,daemon=True);self.coach_thread.start();return True
     def coaching(self,c,signal):
-        if self.bridge.live or c.get("risk_preset")!="adaptive" or c.get("school")!="LocalAuto" or signal.get("action")=="WAIT":return signal
+        if self.bridge.live or c.get("risk_preset") not in ("adaptive","goal","goal_test") or c.get("school")!="LocalAuto" or signal.get("action")=="WAIT":return signal
+        if c.get("risk_preset") in ("goal","goal_test"):
+            selected=signal.get("candidate")
+            observed=losses_by_school(self.journal.coach_outcomes(self.bridge.account_key(),self.bridge.identity)).get(selected,{})
+            return {**signal,"action":"WAIT","rejected_action":signal["action"],"reason":"نتائج فعلية سلبية للمرشح؛ فرصة تجريبية فقط."} if observed.get("blocked") else signal
         account=self.bridge.account_key();report=self.journal.coach_report(self.bridge.identity)
         selected=signal.get("candidate")
         if not report.get("accepted") or report.get("profile")!="adaptive" or time.time()-report.get("ts",0)>7*86400:
-            return {**signal,"action":"WAIT","reason":"التعلم التكيفي: لا مرشح اجتاز الاختبار المستقل."}
+            return {**signal,"action":"WAIT","rejected_action":signal["action"],"reason":"التعلم التكيفي: لا مرشح اجتاز الاختبار المستقل."}
         if selected!=report["accepted"]:
-            return {**signal,"action":"WAIT","reason":"التعلم التكيفي: الفرصة ليست من المرشح المختبر."}
+            return {**signal,"action":"WAIT","rejected_action":signal["action"],"reason":"التعلم التكيفي: الفرصة ليست من المرشح المختبر."}
         observed=losses_by_school(self.journal.coach_outcomes(account,self.bridge.identity)).get(selected,{})
         if observed.get("blocked"):
-            return {**signal,"action":"WAIT","reason":"التعلم التكيفي: نتائج صفقات مؤكدة سلبية؛ حظر المرشح."}
+            return {**signal,"action":"WAIT","rejected_action":signal["action"],"reason":"التعلم التكيفي: نتائج صفقات مؤكدة سلبية؛ حظر المرشح."}
         return signal
     def status(self):
         with self.lock:
@@ -183,6 +213,7 @@ class Controller:
                     blocked=self.bridge.auto_gate(c)
                 except BridgeError as exc:
                     result={"action":"WAIT","reason":str(exc),"ok":False}
+                    self.note_entry("gate",str(exc))
                     with self.lock:
                         if generation!=self.generation:return self.last.copy()
                         self.last=result
@@ -196,6 +227,7 @@ class Controller:
                     return result
                 self.state_reason="يراقب السوق"
                 if blocked:
+                    self.note_entry("gate",blocked)
                     self.wait_reason(blocked)
                     signal={"action":"WAIT","reason":blocked,"ok":False}
                     with self.lock: self.last=signal
@@ -203,14 +235,20 @@ class Controller:
             try:
                 c=self.effective(c)
                 market=self.bridge.market()
+                c={**c,"live_account":self.bridge.live}
             except BridgeError as exc:
                 if not automatic:raise
                 result={"action":"WAIT","reason":str(exc),"ok":False}
                 with self.lock:
                     if generation==self.generation:self.last=result
+                self.note_entry("data",str(exc))
                 self.wait_reason(str(exc),5)
                 return result
             if automatic:
+                if time.monotonic()-self.probe_at>=30:
+                    self.probe_at=time.monotonic()
+                    try:self.risk_probe=self.bridge.risk_preview(market,c)
+                    except Exception:self.risk_probe="تعذر تقدير تكلفة اللوت حالياً"
                 school=c.get("school","ICT")
                 frame=decision_frame(school)
                 bar=market["candles"][frame][-1]["time"]
@@ -222,15 +260,18 @@ class Controller:
                     if self.last_auto_bar==key: return self.last.copy()
                     self.last_auto_bar=key;self.decision_count+=1
             scores=self.journal.scores(self.bridge.account_key())
-            if not self.bridge.live and c.get("risk_preset")=="adaptive" and c.get("school")=="LocalAuto":
+            if not self.bridge.live and c.get("risk_preset") in ("adaptive","goal","goal_test") and c.get("school")=="LocalAuto":
                 report=self.journal.coach_report(self.bridge.identity)
-                if report.get("accepted"):scores[report["accepted"]]=1e6
+                if report.get("accepted") and report.get("profile")==c.get("risk_preset"):scores[report["accepted"]]=1e6
             signal=self.ai.analyze(market,c,custom) if custom else self.strategy.decide(market,c,scores)
             if not custom:signal=self.coaching(c,signal)
             with self.lock:
                 if automatic and generation!=self.generation:return self.last.copy()
                 self.last=signal
                 if signal.get("metrics"):self.last_ai_metrics=signal["metrics"]
+            if automatic and signal["action"]=="WAIT":
+                self.note_entry("signal",signal["reason"])
+                self.shadow_offer(signal,market,c)
             self.journal.add("SIGNAL",signal.get("school",c.get("school","ICT"))+" | "+signal["action"]+" | "+signal["reason"])
             message=None
             if automatic and not signal.get("ok"):
@@ -258,12 +299,16 @@ class Controller:
                                 market["scalp"]=signal["candidate"] in SCALP_MODES
                             result=self.bridge.execute_demo(signal["action"],market,c,self.journal,allowed)
                             self.record_trade(result,signal,c)
+                            self.note_entry("order",signal["action"]+" | "+str(result["volume"]))
                             if result.get("safety_warning"):self.pause(result["safety_warning"])
                             message=f"تم تنفيذ {self.mode()}: {signal['action']} #{result['order']} | {result['volume']} lot | SL {result['sl']:.2f} | TP {result['tp']:.2f} | {c.get('school','ICT')}"
                             self.journal.add("ORDER",message)
                         except BridgeError as exc:
                             message="Order blocked: "+str(exc)
                             self.journal.add("WARN",message)
+                            self.note_entry("risk",str(exc))
+                            if not self.journal.pending_send(self.bridge.account_key()):self.shadow_offer({**signal,"reason":str(exc)},market,c)
+                            with self.lock:self.last={**signal,"action":"WAIT","reason":str(exc),"rejected_action":signal["action"]}
                             if "Uncertain" in message or "not confirmed" in message or "Account changed" in message:
                                 self.pause(message)
                             else:self.wait_reason(str(exc),5)
@@ -299,9 +344,9 @@ class Controller:
                     with self.paper_lock:self.paper.reason=safe_text(str(exc),limit=200)
             try:
                 c=self.settings.snapshot()
-                if self.bridge.connected and not self.bridge.live and c.get("risk_preset")=="adaptive" and c.get("coach_auto",True) and time.monotonic()>=self.coach_next:
+                if self.bridge.connected and not self.bridge.live and c.get("risk_preset") in ("adaptive","goal","goal_test") and c.get("coach_auto",True) and time.monotonic()>=self.coach_next:
                     report=self.journal.coach_report(self.bridge.identity)
-                    if report.get("profile")!="adaptive" or time.time()-report.get("ts",0)>=86400:
+                    if report.get("profile")!=c.get("risk_preset") or time.time()-report.get("ts",0)>=86400:
                         if not self.bridge.snapshot()["positions"]:self.train(True)
                     else:self.coach_next=time.monotonic()+3600
                 delay=max(5,min(3600,int(c["interval"])))
@@ -386,6 +431,16 @@ class Controller:
             if self.paper.position and self.paper.account==self.bridge.account_key():
                 try:self.paper.mark(self.bridge.quote())
                 except BridgeError:pass
+        if not self.bridge.live:
+            try:
+                identity=self.bridge.identity
+                with self.shadow_lock:active_shadow=self.shadow.position is not None
+                if active_shadow:
+                    quote=self.bridge.quote()
+                    with self.shadow_lock:self.shadow.mark(identity,quote)
+                if time.monotonic()-self.shadow_at>=10:
+                    self.shadow_summary=self.shadow.stats(identity);self.shadow_at=time.monotonic()
+            except Exception:pass
         positions=self.bridge.managed_positions()
         self.monitor_active=bool(positions) or bool(self.paper.position)
         now=time.monotonic();self.monitor_status="يراقب "+str(len(positions))+" صفقة"

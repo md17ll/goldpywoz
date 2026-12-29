@@ -13,6 +13,11 @@ def risk_config_valid(c):
         v=c.get(key,default)
         if type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=maximum:return False
     if c.get("strict_mode",False) and c.get("min_reward_risk",1.)<=0:return False
+    for k in ("goal_lot","fixed_lot","weekly_profit_limit","max_weekly_loss","profit_lock_start","max_floating_loss","profit_lock_fraction"):
+        v=c.get(k,0)
+        if type(v) not in (int,float) or not math.isfinite(v) or v<0:return False
+    if c.get("profit_lock_fraction",0)>1:return False
+    if c.get("risk_preset") in ("goal","goal_test") and (not positive(c.get("fixed_lot")) or not positive(c.get("daily_profit_limit")) or abs(c["fixed_lot"]-c["max_lot"])>1e-10):return False
     target=c.get("daily_profit_limit",0)
     interval=c.get("interval",60)
     count=c.get("max_daily_trades",0); cooldown=c.get("cooldown_seconds",60)

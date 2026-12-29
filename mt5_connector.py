@@ -1,7 +1,7 @@
 """Windows-only official MetaTrader 5 adapter: no fabricated status, quotes, or P&L."""
 import threading, time, math, datetime
 from market_guard import entry_guard
-from presets import effective, exit_policy
+from presets import effective, exit_policy, entry_policy
 from risk_manager import calculate_volume, trade_levels, atr, risk_config_valid, positive, strict_volume
 
 SYMBOL="XAUUSDm"
@@ -170,9 +170,19 @@ class GoldMT5Connector:
             for pid in closed_ids:
                 if totals[pid]<0:streak+=1
                 else:break
-            return {"net":pnl,"closed_deals":exits,"drawdown":drawdown,"loss_streak":streak,
+            return {"net":pnl,"closed_deals":exits,"drawdown":drawdown,"peak":peak,"loss_streak":streak,
                     "entries":len({getattr(d,"order",getattr(d,"ticket",idx)) for idx,d in enumerate(entries)}),
                     "last_entry":max((int(getattr(d,"time",0)) for d in entries),default=0)}
+    def weekly_pnl(self):
+        with self.lock:
+            self._account()
+            end=datetime.datetime.now(datetime.timezone.utc)
+            start=(end-datetime.timedelta(days=end.weekday())).replace(hour=0,minute=0,second=0,microsecond=0)
+            deals=self.api.history_deals_get(start,end)
+            if deals is None:raise BridgeError("Weekly deal history unavailable.")
+            value=sum(float(d.profit)+float(d.commission)+float(d.swap)+float(getattr(d,"fee",0)) for d in deals if d.symbol==SYMBOL and d.magic==MAGIC)
+            if not math.isfinite(value):raise BridgeError("Weekly P&L unavailable.")
+            return value
     def _limits(self,config):
         daily=self.daily_pnl(); pnl=daily["net"]
         if not math.isfinite(pnl): raise BridgeError("Daily P&L unavailable.")
@@ -181,6 +191,18 @@ class GoldMT5Connector:
         if pnl<=-config["max_daily_loss"]: raise BridgeError("Daily loss threshold reached.")
         target=config.get("daily_profit_limit",0)
         if positive(target) and pnl>=target: raise BridgeError("Daily profit threshold reached.")
+        lock_start=config.get("profit_lock_start",0);lock_fraction=config.get("profit_lock_fraction",0)
+        if lock_start>0 and lock_fraction>0 and daily.get("peak",0)>=lock_start and pnl<=daily["peak"]*lock_fraction:
+            raise BridgeError("Daily profit protection guard reached.")
+        week_target=config.get("weekly_profit_limit",0);week_loss=config.get("max_weekly_loss",0)
+        if week_target>0 or week_loss>0:
+            week=self.weekly_pnl()
+            if week_target>0 and week>=week_target:raise BridgeError("Weekly profit threshold reached.")
+            if week_loss>0 and week<=-week_loss:raise BridgeError("Weekly loss threshold reached.")
+        if config.get("max_floating_loss",0)>0:
+            a,_=self._account()
+            if not all(math.isfinite(float(x)) for x in (a.balance,a.equity)):raise BridgeError("Account equity unavailable.")
+            if a.balance-a.equity>=config["max_floating_loss"]:raise BridgeError("Floating loss guard reached.")
         limit=config.get("max_daily_trades",0)
         if limit and daily["entries"]>=limit: raise BridgeError("Daily trade count threshold reached.")
         cooldown=config.get("cooldown_seconds",60)
@@ -255,7 +277,7 @@ class GoldMT5Connector:
             a,t=self._account()
             if not self.eligible(a) or a.currency!="USD" or not (a.trade_allowed and a.trade_expert and t.trade_allowed and not t.tradeapi_disabled):
                 raise BridgeError("تحقق من تفعيل الحساب وصلاحية التداول الآلي وعملة USD")
-            config=self.effective_config(config,{"balance":a.balance,"equity":a.equity})
+            config=self.effective_config(config,{"balance":a.balance,"equity":a.equity,"demo":not self.live})
             if not risk_config_valid(config): raise BridgeError("Invalid risk configuration.")
             guard=entry_guard(config)
             if guard:return guard
@@ -269,6 +291,22 @@ class GoldMT5Connector:
             if tick.ask-tick.bid>config["max_spread"]: return "السبريد يتجاوز الحد؛ لا طلب AI جديد."
             pnl,blocked=self._limits(config)
             return blocked or ""
+    def risk_preview(self,market,config):
+        """Indicative broker-calculated stop cost, no order check/send or reservations."""
+        with self.lock:
+            a,_=self._account();api=self.api;info=api.symbol_info(SYMBOL)
+            if info is None:return "مواصفات العقد غير متاحة"
+            from strategies import SCALP_MODES
+            scalp=config.get("school") in SCALP_MODES;c=entry_policy(config,{**market,"scalp":scalp})
+            v=atr(market["candles"]["M1" if scalp else "M5"]);lot=c.get("fixed_lot") or info.volume_min
+            if not positive(v):return "بيانات ATR غير كافية"
+            levels=trade_levels("BUY",market["ask"],v*c.get("atr_stop_mult",1 if scalp else 1.5),(info.trade_stops_level+2)*info.point+market["ask"]-market["bid"],info.digits,c.get("target_rr",2))
+            if not levels:return "لا يمكن تقدير الوقف"
+            d=c.get("max_deviation_points",10)*info.point
+            loss=api.order_calc_profit(api.ORDER_TYPE_BUY,SYMBOL,lot,market["ask"]+d,levels[0]-d)
+            if loss is None or not math.isfinite(loss) or loss>=0:return "تقدير المخاطرة غير متاح"
+            cost=abs(loss)+c.get("exit_fee_buffer_usd",0)
+            return f"تقدير اللوت {lot:g}: {cost:.2f} USD / سقف {c['risk_budget']:.2f} USD"+(" • لا يكفي السقف" if cost>c["risk_budget"] else " • ضمن سقف الصفقة (تقديري)")
     def execute_demo(self, action, market, config, journal, allowed=lambda: True):
         """One demo-only order; validate independently, never retry uncertain execution."""
         with self.lock:
@@ -277,7 +315,7 @@ class GoldMT5Connector:
             if not self.eligible(a):raise BridgeError("Real-account execution locked.")
             if a.currency!="USD": raise BridgeError("Risk controls require USD account currency.")
             if not (a.trade_allowed and a.trade_expert and t.trade_allowed and not t.tradeapi_disabled): raise BridgeError("Enable Algo Trading and Python API access in MT5.")
-            config=self.effective_config(config,{"balance":a.balance,"equity":a.equity})
+            config=self.effective_config(config,{"balance":a.balance,"equity":a.equity,"demo":not self.live})
             if not risk_config_valid(config): raise BridgeError("Set explicit positive risk and loss limits before trading.")
             guard=entry_guard(config)
             if guard:raise BridgeError(guard)
@@ -292,6 +330,7 @@ class GoldMT5Connector:
             if not positive(tick.ask) or not positive(tick.bid) or tick.ask<tick.bid or tick.ask-tick.bid>config["max_spread"]:
                 raise BridgeError("Invalid quote or spread exceeds limit.")
             if action not in ("BUY","SELL"): raise BridgeError("Invalid direction.")
+            config=entry_policy(config,market)
             volatility=atr(market["candles"].get("M1" if market.get("scalp") else "M5",[]))
             if volatility is None: raise BridgeError("Insufficient volatility data.")
             order_type=api.ORDER_TYPE_BUY if action=="BUY" else api.ORDER_TYPE_SELL
@@ -308,9 +347,17 @@ class GoldMT5Connector:
                 # Never reuse profits to expand the per-trade ceiling.
                 daily=self.daily_pnl()
                 budget=min(budget,config["max_drawdown_usd"]-daily["drawdown"])
+            if config.get("max_weekly_loss",0)>0:budget=min(budget,config["max_weekly_loss"]+self.weekly_pnl())
+            fixed=config.get("fixed_lot",0)
+            if fixed and (fixed<info.volume_min or fixed>info.volume_max or abs(round(fixed/info.volume_step)*info.volume_step-fixed)>1e-9):
+                raise BridgeError(f"اللوت المحدد {fixed:g} غير متوافق مع الوسيط: الحد الأدنى {info.volume_min:g} والخطوة {info.volume_step:g}.")
             volume=calculate_volume(budget,abs(loss),info.volume_min,info.volume_max,info.volume_step,config["max_lot"])
-            if volume is None: raise BridgeError(f"أصغر عقد {info.volume_min:g} يحتاج مخاطرة {abs(loss)*info.volume_min:.2f} USD؛ المتاح {budget:.2f} USD. انتظار.")
+            if volume is None: raise BridgeError(f"{'اللوت المحدد' if fixed else 'أصغر عقد'} {fixed or info.volume_min:g} يحتاج مخاطرة {abs(loss)*(fixed or info.volume_min):.2f} USD؛ المتاح {budget:.2f} USD. انتظار.")
             desired=market.get("manual_lot",0)
+            if fixed:
+                if desired and abs(desired-fixed)>1e-9:raise BridgeError("اللوت اليدوي مختلف عن اللوت الثابت؛ عدّل الملف أولاً.")
+                desired=fixed
+                if abs(loss)*fixed>budget:raise BridgeError(f"اللوت المحدد {fixed:g} يحتاج مخاطرة {abs(loss)*fixed:.2f} USD؛ المتاح {budget:.2f} USD. لم يغيَّر اللوت.")
             if desired:
                 from risk_manager import floor_volume
                 if not positive(desired) or desired>volume+1e-10 or desired<info.volume_min or abs(floor_volume(desired,info.volume_step)-desired)>1e-9:raise BridgeError("Requested lot exceeds risk or broker volume step.")
@@ -327,7 +374,7 @@ class GoldMT5Connector:
                 reward=api.order_calc_profit(order_type,SYMBOL,1.0,worst_entry,worst_target)
                 if adverse is None or reward is None or not math.isfinite(adverse) or not math.isfinite(reward) or adverse>=0 or reward<=0:raise BridgeError("تعذر حساب تقدير المخاطرة والعائد.")
                 plan=strict_volume(config,budget,abs(adverse),reward,info.volume_min,info.volume_max,info.volume_step,config["max_lot"],getattr(a,"equity",None),desired=desired)
-                if plan is None:raise BridgeError(f"حماية الدقة: مخاطرة أصغر عقد بعد الاحتياط {abs(adverse)*info.volume_min+config.get('exit_fee_buffer_usd',0):.2f} USD؛ السقف {budget:.2f} USD، أو العائد غير كافٍ.")
+                if plan is None:raise BridgeError(f"حماية الدقة: مخاطرة {'اللوت المحدد' if fixed else 'أصغر عقد'} بعد الاحتياط {abs(adverse)*(fixed or info.volume_min)+config.get('exit_fee_buffer_usd',0):.2f} USD؛ السقف {budget:.2f} USD، أو العائد غير كافٍ.")
                 volume,risk,reward=plan;estimates={"risk_estimate":risk,"reward_estimate":reward}
                 estimates["policy"]=exit_policy(config,risk,volatility)
             if config.get("margin_fraction"):
@@ -349,7 +396,7 @@ class GoldMT5Connector:
             positions=api.positions_get(symbol=SYMBOL);orders=api.orders_get(symbol=SYMBOL)
             if positions is None or orders is None or positions or orders:raise BridgeError("Position/order state changed before submission.")
             if config.get("risk_preset","custom")!="custom":
-                latest=self.effective_config(config,{"balance":fresh.balance,"equity":fresh.equity})
+                latest=self.effective_config(config,{"balance":fresh.balance,"equity":fresh.equity,"demo":not self.live})
                 if estimates.get("risk_estimate",float("inf"))>latest["risk_budget"]+1e-8:
                     raise BridgeError("تغيرت قيمة الحساب قبل الإرسال.")
                 if margin>getattr(fresh,"margin_free",0)*latest["margin_fraction"]:raise BridgeError("تغير الهامش قبل الإرسال.")

@@ -1,4 +1,4 @@
-GOLD AI BRIDGE — Windows x64, version 4.0.0
+GOLD AI BRIDGE — Windows x64, version 4.1.0
 
 This setup installs the local Gold AI Bridge desktop application.
 MetaTrader 5 must be installed separately on your computer.
@@ -15,3 +15,5 @@ MetaTrader 5 must be installed separately on your computer.
 
 For more details, read README.md in the installation directory.
 
+
+4.1: enter daily goal and exact lot in Risk > Goal and lot. Test profile is Demo only. A goal never forces a trade or raises risk. Stop/target fills can differ.

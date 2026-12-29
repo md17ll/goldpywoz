@@ -1,10 +1,12 @@
 """Non-broker simulation. Historical bar replay uses only candles closed at decision time."""
 import bisect,math,time,datetime
 from risk_manager import atr,calculate_volume,trade_levels,risk_config_valid,strict_volume
+from presets import entry_policy
 from strategies import RULES,evaluate,local_candidate,SCALP_MODES,decision_frame,local_auto,strict_filter
 
 DURATIONS={"M1":60,"M5":300,"M15":900,"H1":3600}
 def model_order(action,market,c,contract,school):
+    c=entry_policy(c,{**market,"scalp":school in SCALP_MODES})
     price=market["ask"] if action=="BUY" else market["bid"]
     volatility=atr(market["candles"]["M1" if school in SCALP_MODES else "M5"])
     if volatility is None:return None
@@ -15,7 +17,7 @@ def model_order(action,market,c,contract,school):
     lot=calculate_volume(c["risk_budget"],abs(price-sl)*contract["size"],contract["min"],contract["max"],contract["step"],c["max_lot"])
     if lot is None:return None
     if c.get("strict_mode",False):
-        plan=strict_volume({**c,"risk_equity_pct":0},c["risk_budget"],abs(price-sl)*contract["size"],abs(tp-price)*contract["size"],contract["min"],contract["max"],contract["step"],c["max_lot"],fee=c.get("paper_fee_usd",0)+c.get("exit_fee_buffer_usd",0))
+        plan=strict_volume({**c,"risk_equity_pct":0},c["risk_budget"],abs(price-sl)*contract["size"],abs(tp-price)*contract["size"],contract["min"],contract["max"],contract["step"],c["max_lot"],fee=c.get("paper_fee_usd",0)+c.get("exit_fee_buffer_usd",0),desired=c.get("fixed_lot",0))
         if plan is None:return None
         lot=plan[0]
     return {"side":action,"price":price,"sl":sl,"tp":tp,"volume":lot,"school":school,"time":market["quote_time"],"contract":contract["size"],"fee":c.get("paper_fee_usd",0)+(c.get("exit_fee_buffer_usd",0) if c.get("risk_preset","custom")!="custom" else 0)}

@@ -235,7 +235,7 @@ FAMILIES={
 def family(school):
     return next((k for k,v in FAMILIES.items() if school in v),school)
 
-def local_auto(market,scores=None):
+def local_auto(market,scores=None,adaptive=False):
     frames=validate(market);state=regime(market)
     if state=="volatile":return signal("WAIT","تذبذب مرتفع؛ انتظار استقرار السوق.","LocalAuto",source="local",regime=state,quality=0)
     # All local rules considered; only regime-appropriate families may enter.
@@ -244,10 +244,18 @@ def local_auto(market,scores=None):
     hits=[r for r in hits if r["ok"] and r["action"] in ("BUY","SELL")]
     directions={r["action"] for r in hits};families={family(r["school"]) for r in hits}
     quality=min(100,30*len(families))
-    if len(directions)!=1 or len(families)<2:
-        return signal("WAIT","السوق "+state+" • "+str(len(hits))+" إشارات / "+str(len(families))+" عائلات؛ لا توافق كافٍ.","LocalAuto",source="local",regime=state,quality=quality,checked=len(eligible))
+    # Optional DEMO goal profile: a complete rule plus M5/M15 trend and
+    # a closed M1 candle in the same direction is a separate confirmation path.
+    # Opposite signals are NEVER permitted to enter.
+    confirmed=False
+    if adaptive and state=="trend" and len(directions)==1 and len(families)==1:
+        side=1 if next(iter(directions))=="BUY" else -1
+        candle=frames["M1"][-1]
+        confirmed=trend(frames["M5"])==trend(frames["M15"])==side and (candle["close"]-candle["open"])*side>0
+    if len(directions)!=1 or (len(families)<2 and not confirmed):
+        return signal("WAIT","السوق "+state+" • "+str(len(hits))+" إشارات / "+str(len(families))+" عائلات؛ لا توافق كافٍ.","LocalAuto",source="local",regime=state,quality=quality,checked=len(eligible),rejected_action=next(iter(directions)) if len(directions)==1 else None)
     candidate=max(hits,key=lambda r:(scores or {}).get(r["school"],0))
-    return signal(candidate["action"],"توافق "+", ".join(r["school"] for r in hits),"LocalAuto",source="local",candidate=candidate["school"],regime=state,quality=quality,checked=len(eligible))
+    return signal(candidate["action"],("قاعدة + تأكيد M5/M15 وM1: " if confirmed else "توافق ")+", ".join(r["school"] for r in hits),"LocalAuto",source="local",candidate=candidate["school"],regime=state,quality=quality,checked=len(eligible))
 
 def strict_filter(result,market,config):
     if not result.get("ok") or result["action"]=="WAIT" or not config.get("strict_mode",False):return result
@@ -257,7 +265,7 @@ def strict_filter(result,market,config):
     elif not vol or spread<0 or spread>vol*.25:reason="حماية الدقة: السبريد مرتفع نسبةً إلى ATR M1"
     elif state=="trend" and trend(frames["M15"])!=direction:reason="حماية الدقة: اتجاه M15 معاكس"
     else:return {**result,"regime":state}
-    return {**result,"action":"WAIT","reason":reason,"regime":state}
+    return {**result,"action":"WAIT","rejected_action":result["action"],"reason":reason,"regime":state}
 
 class StrategyEngine:
     def __init__(self,ai): self.ai=ai
@@ -269,7 +277,7 @@ class StrategyEngine:
         school=c.get("school","ICT")
         if school in RULES: return evaluate(school,market)
         if school=="LocalAuto":
-            try:return local_auto(market,scores)
+            try:return local_auto(market,scores,adaptive=c.get("adaptive_confirmation",False) and not c.get("live_account",False))
             except (ValueError,TypeError,KeyError,OverflowError) as exc:return signal("WAIT",str(exc),school,False)
         try: validate(market)
         except (ValueError,TypeError,KeyError,OverflowError) as exc: return signal("WAIT",str(exc),school,False,source="validation")

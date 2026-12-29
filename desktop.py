@@ -20,7 +20,7 @@ from coach import losses_by_school
 from market_guard import read_calendar
 from diagnostics import system_report, report_text, key_summary, model_summary
 
-VERSION="4.0.0"
+VERSION="4.1.0"
 BG="#0b1018"; PANEL="#121b28"; CARD="#172333"; EDGE="#26374a"
 TEXT="#eaf0f6"; MUTED="#94a7ba"; GREEN="#36d6a0"; RED="#ff7385"; GOLD="#eac789"
 FRAMES=("M1","M5","M15","M30","H1","H4")
@@ -38,7 +38,9 @@ RISK=[("أدنى نسبة عائد / مخاطرة","min_reward_risk"),("حد م�
  ("أقصى سبريد · وحدة سعر","max_spread"),("فترة الفحص · ثانية","interval"),
  ("أقصى عدد دخول يومي","max_daily_trades"),("التهدئة بعد الدخول · ثانية","cooldown_seconds"),
  ("حد خسائر متتالية","max_loss_streak"),("حد التراجع اليومي · USD","max_drawdown_usd"),
- ("أقصى انحراف · نقطة","max_deviation_points"),("حد طلبات AI في اليوم","max_daily_ai_calls")]
+ ("أقصى انحراف · نقطة","max_deviation_points"),("حد طلبات AI في اليوم","max_daily_ai_calls"),
+ ("هدف الربح الأسبوعي · USD","weekly_profit_limit"),("حد الخسارة الأسبوعية · USD","max_weekly_loss"),
+ ("تفعيل حماية أرباح اليوم عند · USD","profit_lock_start"),("جزء الربح المحمي (0–1)","profit_lock_fraction"),("حد الخسارة العائمة للحساب · USD","max_floating_loss")]
 EXIT=[("هدف صافي الربح التقديري · USD","scalp_profit_usd"),("أقصى مدة للصفقة · ثانية","max_hold_seconds"),
  ("احتياط تكلفة الإغلاق · USD","exit_fee_buffer_usd"),("التعادل عند ربح · USD","break_even_usd"),
  ("بدء الوقف المتحرك عند ربح · USD","trailing_start_usd"),("مسافة الوقف المتحرك · سعر","trailing_distance")]
@@ -47,6 +49,12 @@ SESSION=[("بدء الجلسة · UTC","session_start_utc"),("نهاية الج�
 LAB=[("أيام الاختبار (1–14)","days"),("السبريد في المحاكاة · سعر","spread"),
  ("الانزلاق لكل طرف · سعر","slippage"),("تكلفة الصفقة · USD","paper_fee_usd")]
 HELP={
+"goal_lot":"حجم العقد الذي تحدده أنت. لا يرفع ولا يخفض البرنامج هذا الحجم؛ يرفض الفرصة إن لم تناسب حدود المخاطر ومواصفات الوسيط.",
+"weekly_profit_limit":"صافي هدف الأسبوع من الاثنين UTC؛ يوقف دخول صفقات جديدة عند بلوغه. صفر = معطل.",
+"max_weekly_loss":"حد الخسارة المحققة للأسبوع UTC. يوقف الدخول الجديد ولا يضمن سعر الإغلاق.",
+"profit_lock_start":"بعد وصول صافي أرباح اليوم إلى هذا المقدار، تراقب الحماية التراجع منه. صفر = معطل.",
+"profit_lock_fraction":"جزء الذروة المحقق الذي تحاول حماية الدخول الجديد منه: 0.5 يعني نصف الذروة. لا يضمن الأرباح ولا يغلق المراكز القائمة.",
+"max_floating_loss":"حماية الدخول الجديد عند انخفاض سيولة الحساب عن رصيده بهذه القيمة؛ تشمل المراكز الأخرى، ولا تغلقها.",
 "risk_budget":"أقصى خسارة تقديرية لكل صفقة عند SL بالدولار. يقلل المحرك الحجم؛ لا يتجاوز الحد عمداً.",
 "max_daily_loss":"حد صافي خسارة البوت اليومي UTC. يوقف الدخول الجديد مؤقتاً حتى اليوم التالي؛ إدارة المراكز مستمرة.",
 "daily_profit_limit":"عند بلوغ الهدف اليومي، ينتظر المحرك اليوم التالي. صفر يعطله.",
@@ -483,8 +491,11 @@ class Terminal(W.QMainWindow):
                 if isinstance(e,W.QCheckBox):e.setChecked(new)
                 else:e.setText(new)
             item[2]=new
-            derived={"risk_budget","max_daily_loss","max_drawdown_usd","max_loss_streak","max_daily_trades","cooldown_seconds","max_lot","min_reward_risk","risk_equity_pct","strict_mode","scalp_profit_usd","max_hold_seconds","break_even_usd","trailing_start_usd","trailing_distance"}
-            if k in derived:e.setEnabled(self.config.get("risk_preset","custom")=="custom")
+            derived={"risk_budget","max_daily_loss","max_drawdown_usd","max_loss_streak","max_daily_trades","cooldown_seconds","max_lot","min_reward_risk","risk_equity_pct","strict_mode","scalp_profit_usd","max_hold_seconds","break_even_usd","trailing_start_usd","trailing_distance","weekly_profit_limit","max_weekly_loss","profit_lock_start","profit_lock_fraction","max_floating_loss"}
+            if k in derived:
+                preset=self.config.get("risk_preset","custom")
+                optional={"weekly_profit_limit","max_weekly_loss","profit_lock_start","profit_lock_fraction","max_floating_loss"}
+                e.setEnabled(preset=="custom" or k in optional and preset not in ("goal","goal_test"))
     def mark_saved(self,inputs):
         for item in self.bound_fields:
             if item[0] in inputs and item[1] is inputs[item[0]]:
@@ -515,12 +526,24 @@ class Terminal(W.QMainWindow):
         f,fl=self.card("الإعدادات التلقائية","اختر ملفاً واحداً. تتغير الحدود مع قيمة الحساب؛ لا يتم رفع اللوت لتعويض الخسائر.")
         self.preset_buttons={}
         grid=W.QGridLayout();grid.setSpacing(10)
-        descs={"conservative":"انتقائي · سقف منخفض للمخاطرة","balanced":"اختبار متوازن · سقف أعلى نسبياً","scalp":"فحص سريع · مدة قصيرة للصفقة","adaptive":"Demo · يختار التداول التلقائي + مرشح مختبر","custom":"تحكم يدوي · الاحتفاظ بقيمك السابقة"}
+        descs={"conservative":"انتقائي · سقف منخفض للمخاطرة","balanced":"اختبار متوازن · سقف أعلى نسبياً","scalp":"فحص سريع · مدة قصيرة للصفقة","adaptive":"Demo · يختار التداول التلقائي + مرشح مختبر","goal":"الهدف واللوت منك · باقي الحدود محسوبة","goal_test":"Demo فقط · اختبار تنفيذ بحد تجريبي مختلف","custom":"تحكم يدوي · الاحتفاظ بقيمك السابقة"}
         for i,k in enumerate((*PROFILES,"custom")):
             item,il=self.card(PROFILES[k][0] if k in PROFILES else "مخصص",descs[k])
             row=hl();b=button("اختيار",lambda k=k:self.select_preset(k),"secondary");self.preset_buttons[k]=b;row.addWidget(b,1)
-            row.addWidget(self.help_button("ملف المخاطر",descs[k]+"؛ لا يضمن أرباحاً. أصغر عقد قد يتجاوز الحد، فينتظر المحرك."));il.addLayout(row);grid.addWidget(item,0,i)
+            row.addWidget(self.help_button("ملف المخاطر",descs[k]+"؛ لا يضمن أرباحاً. أصغر عقد قد يتجاوز الحد، فينتظر المحرك."));il.addLayout(row);grid.addWidget(item,i//3,i%3)
         fl.addLayout(grid);pl.addWidget(f)
+        goal,gl=self.card("🎯 هدف الربح + اللوت الثابت","أدخل القيم التي تريدها. الهدف لا يرفع المخاطرة ولا يغير اللوت.")
+        gr=hl();self.goal_fields={}
+        for title,key in (("هدف الربح اليومي · USD","daily_profit_limit"),("اللوت الثابت · Lot","goal_lot")):
+            h=W.QWidget();vlh=vl(h,0,4);r=hl();r.addWidget(label(title,"muted"),1);r.addWidget(self.help_button(title,HELP[key]));vlh.addLayout(r)
+            e=edit(self.config.get(key,0));self.goal_fields[key]=e;vlh.addWidget(e);gr.addWidget(h,1)
+        self.register_fields(self.goal_fields);gl.addLayout(gr)
+        self.goal_test=W.QCheckBox("مختبر التنفيذ (Demo فقط) · سقف 2% لكل صفقة / 4% يومياً")
+        self.goal_test.setChecked(self.config.get("risk_preset")=="goal_test" and self.mode=="DEMO");self.goal_test.setEnabled(self.mode=="DEMO");gl.addWidget(self.goal_test)
+        gl.addWidget(label("المختبر اختياري للتجربة فقط، ولا يعمل بالحساب الحقيقي. لا يضمن دخولاً أو ربحاً.","muted",True))
+        gl.addWidget(button("حفظ وتفعيل ملف الهدف واللوت",self.save_goal,"primary"))
+        self.goal_progress=W.QProgressBar();self.goal_progress.setRange(0,100);self.goal_progress.setFormat("%p%");gl.addWidget(self.goal_progress)
+        self.goal_note=label("—","muted",True);gl.addWidget(self.goal_note);goal_page=W.QWidget();gpl=vl(goal_page,9);gpl.addWidget(goal);gpl.addStretch(1)
         detail,dl=self.card("الحدود الفعلية لهذا الحساب","القيم تقديرية؛ التنفيذ يعتمد على حساب الوسيط وبيانات السعر الحديثة.")
         self.preset_preview=label("اربط MT5 لعرض القيم تلقائياً.","section",True);dl.addWidget(self.preset_preview)
         for title,desc in (
@@ -530,15 +553,40 @@ class Terminal(W.QMainWindow):
             ("التعلم المحلي","التكيفي يعمل مع التداول التلقائي على Demo فقط. لا يغير سقف المخاطرة. عند غياب أدلة كافية ينتظر."),
             ("حساب حقيقي","الملف ليس توصية مالية. يتطلب تفعيل LIVE محلياً، ولا يسمح للتعلم بتغيير قرارات LIVE تلقائياً.")):
             row=hl();row.addWidget(label(title,"muted"),1);row.addWidget(self.help_button(title,desc));dl.addLayout(row)
-        pl.addWidget(detail);pl.addStretch(1)
+        pl.addWidget(detail);watch,wl=self.card("مراقب الفرص والحماية","التشخيص يوضح هل غابت الإشارة أم رفضتها الحماية أم تم التنفيذ.")
+        self.entry_counters=label("—","section",True);wl.addWidget(self.entry_counters)
+        self.entry_reason=label("بانتظار تشغيل الدخول","muted",True);wl.addWidget(self.entry_reason)
+        self.shadow_note=label("المحاكاة الصامتة · Demo فقط","muted",True);wl.addWidget(self.shadow_note);watch_page=W.QWidget();wpl=vl(watch_page,9);wpl.addWidget(watch);wpl.addStretch(1);pl.addStretch(1)
         r=self.form("حدود الدخول","القيم 0 تعطل الحدود الاختيارية فقط. حد المخاطرة والخسارة إلزاميان.",RISK,(("وضع الدقة الصارمة","strict_mode"),("السماح بتشغيل Demo من تيليغرام","remote_demo_enabled"),),save="risk")
         e=self.form("سياسة الإغلاق الذكي","تطبق على المراكز الجديدة؛ أوامر SL/TP لدى الوسيط. الربح المستهدف تقديري.",EXIT,save="exit")
         def calendar(fl,inputs):
             fl.addWidget(button("اختيار ملف JSON",lambda:self.pick(inputs["news_file"],"JSON (*.json)")))
             fl.addWidget(button("فحص تغطية التقويم",lambda:self.verify_calendar(inputs["news_file"].text())))
         s=self.form("الجلسات والأخبار","التقويم ملف مستورد؛ عند انتهاء تغطيته يُمنع الدخول إذا كان الحظر مفعلاً.",SESSION,(("تفعيل توقيت الجلسة","session_enabled"),("حظر الأخبار","news_enabled")),(("ملف التقويم","news_file"),),"session",calendar)
-        return self.tabbed([("الإعدادات التلقائية",self.scroll(presets)),("حدود المخاطر",r),("إدارة الخروج",e),("الأخبار والجلسات",s)])
+        self.risk_tabs=self.tabbed([("الإعدادات التلقائية",self.scroll(presets)),("الهدف واللوت",self.scroll(goal_page)),("مراقب الفرص",self.scroll(watch_page)),("حدود المخاطر",r),("إدارة الخروج",e),("الأخبار والجلسات",s)])
+        return self.risk_tabs
+    def save_goal(self):
+        if not self.verified() or self.busy:self.toast("اربط الحساب أولاً",True);return
+        try:
+            data={k:num(e.text()) for k,e in self.goal_fields.items()}
+            if not all(math.isfinite(v) and v>0 for v in data.values()):raise ValueError("حدد هدفاً ولوتاً موجبين.")
+            data["risk_preset"]="goal_test" if self.goal_test.isChecked() and self.mode=="DEMO" else "goal"
+            if not risk_config_valid(effective({**self.config,**data},self.status)):raise ValueError("قيم الملف غير صالحة.")
+        except (ValueError,TypeError,OverflowError) as exc:self.toast(str(exc),True);return
+        if self.mode=="LIVE" and not self.confirm("LIVE","حفظ الهدف واللوت لهذا الحساب الحقيقي؟ سيظل الدخول بحاجة إلى تشغيل يدوي."):return
+        identity=self.status["identity"];mode=self.mode
+        def job():
+            if self.bridge.snapshot()["identity"]!=identity:raise BridgeError("تغير الحساب")
+            contract=self.bridge.contract();lot=data["goal_lot"]
+            if lot<contract["min"] or lot>contract["max"] or abs(round(lot/contract["step"])*contract["step"]-lot)>1e-9:raise BridgeError("اللوت غير متوافق مع حد الوسيط الأدنى وخطوة الحجم.")
+            if mode=="LIVE":self.controller.set_enabled(False)
+            self.controller.apply_settings(data)
+        self.submit("حفظ الهدف واللوت",job,lambda _:(self.mark_saved(self.goal_fields),self.toast("تم حفظ الملف · لا يتغير اللوت تلقائياً")))
     def select_preset(self,key):
+        if key in ("goal","goal_test"):
+            if key=="goal_test" and self.mode!="DEMO":self.toast("مختبر التنفيذ خاص بالديمو",True);return
+            self.goal_test.setChecked(key=="goal_test");self.risk_tabs.setCurrentIndex(1)
+            self.goal_fields["daily_profit_limit"].setFocus();self.toast("أدخل الهدف واللوت ثم اضغط حفظ وتفعيل");return
         if not self.verified() or self.busy:self.toast("اربط الحساب أولاً",True);return
         if self.mode=="LIVE" and key=="adaptive":self.toast("التعلم التكيفي خاص بالتجريبي",True);return
         if self.mode=="LIVE" and not self.confirm("LIVE","حفظ ملف مخاطر لهذا الحساب الحقيقي؟ سيتوقف الدخول حتى تشغيله يدوياً."):return
@@ -756,6 +804,8 @@ class Terminal(W.QMainWindow):
             self.engine.setStyleSheet("color:"+(GREEN if self.active else MUTED))
             sig=self.signal.get("action","WAIT");self.signal_label.setText({"BUY":"إشارة شراء","SELL":"إشارة بيع","WAIT":"انتظار فرصة"}.get(sig,"انتظار") if self.active else "الدخول متوقف")
             self.signal_reason.setText(safe_text(self.signal.get("reason",self.reason) if self.active and self.reason=="يراقب السوق" else self.reason,limit=170))
+            probe=self.controller.entry_report().get("probe","")
+            self.risk_hint.setToolTip(probe or "مراقب المخاطر والحماية")
             self.monitor.setText("إدارة الخروج: "+self.controller.monitor_status)
             checked=self.controller.last_scan
             self.scan_label.setText(("آخر فحص "+fmt_time(checked)+" UTC" if checked else "آخر فحص —")+" · "+str(self.controller.scan_count)+" فحص / "+str(self.controller.decision_count)+" قرار"+(" · مؤشر توافق "+str(self.signal["quality"]) if "quality" in self.signal else ""))
@@ -784,11 +834,19 @@ class Terminal(W.QMainWindow):
             self.exit_table.setToolTip("يعرض حتى 2000 نتيجة مطابقة؛ ضيّق الفترة أو البحث للمزيد.")
         if self.page=="Risk" and "Risk" in self.page_widgets:
             preset=c.get("risk_preset","custom")
+            target=c.get("daily_profit_limit",0);net=p["daily"]["net"] if p else None
+            self.goal_progress.setValue(int(max(0,min(100,100*net/target))) if net is not None and target>0 else 0)
+            self.goal_note.setText((f"{net:+.2f} / {target:.2f} USD · متبقٍ {max(0,target-net):.2f} USD" if net is not None and target>0 else "حدد الهدف لعرض التقدم")+(" · الهدف ليس مضموناً"))
+            r=self.controller.entry_report();counts=r["counts"]
+            self.entry_counters.setText(f"رفض الإشارة {counts.get('signal',0)}  |  بوابة الحماية {counts.get('gate',0)}  |  رفض التنفيذ {counts.get('risk',0)}  |  تنفيذ {counts.get('order',0)}")
+            self.entry_reason.setText(str(r.get("reason","—"))+"\n"+str(r.get("probe","")))
+            shadow=getattr(self.controller,"shadow_summary",{}) if s and self.mode=="DEMO" else {}
+            self.shadow_note.setText(f"اختبار مرفوضة (محاكاة منفصلة): {shadow.get('count',0)} إغلاقات · {shadow.get('net',0):+.2f} USD تقديري. لا يدخل بناءً عليه تلقائياً.")
             for key,btn in self.preset_buttons.items():
-                btn.setText("✓ محدد" if key==preset else "اختيار");btn.setEnabled(bool(s) and not self.busy and key!=preset and not (self.mode=="LIVE" and key=="adaptive"))
+                btn.setText("✓ محدد" if key==preset else "اختيار");btn.setEnabled(bool(s) and not self.busy and key!=preset and not (self.mode=="LIVE" and key in ("adaptive","goal_test")))
             try:
                 ec=effective(c,s)
-                self.preset_preview.setText(f"المخاطرة لكل صفقة: {ec['risk_budget']:.2f} USD | خسارة اليوم: {ec['max_daily_loss']:.2f} USD | حد اللوت: {ec['max_lot']:g}\nحد التراجع: {ec.get('max_drawdown_usd',0):.2f} USD | أدنى عائد / مخاطرة: {ec['min_reward_risk']:g} | التهدئة: {ec['cooldown_seconds']} ثانية\nمدة الصفقة القصوى: {ec['max_hold_seconds']} ثانية | حد الدخول: {ec['max_daily_trades']} / اليوم" if s else "اربط MT5 لعرض القيم")
+                self.preset_preview.setText(f"المخاطرة لكل صفقة: {ec['risk_budget']:.2f} USD | خسارة اليوم: {ec['max_daily_loss']:.2f} USD | {'لوت ثابت' if ec.get('fixed_lot') else 'حد اللوت'}: {ec['max_lot']:g}\nحد التراجع: {ec.get('max_drawdown_usd',0):.2f} USD | أدنى عائد / مخاطرة: {ec['min_reward_risk']:g} | التهدئة: {ec['cooldown_seconds']} ثانية\nمدة الصفقة القصوى: {ec['max_hold_seconds']} ثانية | حد الدخول: {ec['max_daily_trades']} / اليوم" if s else "اربط MT5 لعرض القيم")
             except (ValueError,TypeError):self.preset_preview.setText("قيمة الحساب غير متاحة؛ لا تدخل آلياً.")
         if self.page=="Analytics" and "Analytics" in self.page_widgets:
             self.coach_state.setText(self.controller.coach_status if self.mode=="DEMO" else "التدريب التكيفي غير متاح على LIVE")
@@ -1173,6 +1231,11 @@ def ui_test(path,app):
                                 for idx in range(tabs.count()):
                                     tabs.setCurrentIndex(idx);app.processEvents()
                                     assert tabs.currentWidget().height()>250
+                                tabs.setCurrentIndex(1);app.processEvents()
+                                assert window.goal_fields["goal_lot"].isVisible()
+                                assert window.goal_test.isEnabled()==(mode=="DEMO")
+                                window.grab().save(str(preview/f"{mode.lower()}-goal.png"))
+                                tabs.setCurrentIndex(2);app.processEvents();window.grab().save(str(preview/f"{mode.lower()}-opportunities.png"))
                                 tabs.setCurrentIndex(0)
                             elif page=="Analytics":
                                 tabs=window.page_widgets[page];tabs.setCurrentIndex(2);app.processEvents()

@@ -208,6 +208,9 @@ class Telegram:
         text=f"👑 التداول الآلي | XAUUSDm\n\nالاستراتيجية: {title}\nالمحرك: {mode}\nالتداول: {self.controller.mode()+' نشط' if enabled else 'متوقف'}\n\nآخر قرار: {s['action']}\n{self._safe(s['reason'],1200)}"
         if requires_ai(c["school"]): text+="\nالنموذج: "+c["model"]
         text+="\n"+self.controller.state_reason+"\nمراقبة الخروج: "+self.controller.monitor_status+"\nعدد الفحوص: "+str(self.controller.scan_count)+" | قرارات الشموع: "+str(self.controller.decision_count)
+        report=self.controller.entry_report();counts=report["counts"]
+        text+=f"\n\nمراقب الفرص: إشارة {counts.get('signal',0)} | حماية {counts.get('gate',0)} | تنفيذ مرفوض {counts.get('risk',0)} | ناجح {counts.get('order',0)}"
+        if report.get("probe"):text+="\n"+report["probe"]
         if notice: text+="\n\n"+notice
         return self.render(text,self.gold_keys())
     def ai_keys(self):
@@ -235,6 +238,7 @@ class Telegram:
             try:c=self.controller.effective(c)
             except Exception:return self.render("اربط MT5 لحساب حدود الملف التلقائي.",keyboard([BACK_ROW]))
             notice=(notice+"\n" if notice else "")+"ملف "+PROFILES[preset][0]+" · تعديل الملف من ويندوز؛ القيم المحسوبة محمية."
+            if preset in ("goal","goal_test"):notice+=f"\nاللوت الثابت: {c['fixed_lot']:g} | هدف الأسبوع: {c['weekly_profit_limit']:.2f} USD | حد خسارة الأسبوع: {c['max_weekly_loss']:.2f} USD\nالهدف لا يرفع المخاطرة."
         return self.render(f"🛡️ إدارة المخاطر (Demo فقط)\n\nالمخاطرة: {c['risk_budget']} USD\nحد الخسارة: {c['max_daily_loss']} USD\nحد الربح: {c['daily_profit_limit']} USD\nأقصى لوت: {c['max_lot']}\nأقصى سبريد: {c['max_spread']}\nالفاصل: {c['interval']} ثانية\nحد الدخول: {c.get('max_daily_trades',0)}\nالتهدئة: {c.get('cooldown_seconds',60)} ثانية\n\nالحالة: {'مضبوطة' if risk_config_valid(c) else 'تحتاج ضبط الحدود'}\nحالة الدخول مستقلة عن حفظ الإعدادات."+("\n\n"+notice if notice else ""),self.risk_keys())
     def exit_page(self,notice=""):
         c=self.settings.snapshot()
