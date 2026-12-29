@@ -1,4 +1,4 @@
-GOLD AI BRIDGE — Windows x64, version 4.1.0
+GOLD AI BRIDGE — Windows x64, version 4.2.0
 
 This setup installs the local Gold AI Bridge desktop application.
 MetaTrader 5 must be installed separately on your computer.

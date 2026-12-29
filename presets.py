@@ -43,6 +43,13 @@ def effective(config, snapshot):
 
 def entry_policy(config, market):
     """Volatility-aware hold and stop distances, never risk escalation to meet a target."""
+    if market.get("ultra"):
+        from ultra import setup_valid
+        if not setup_valid(config) or not positive(market.get("ultra_distance")):raise ValueError("Ultra: invalid target or tick stop")
+        from risk_manager import atr
+        vol=atr(market["candles"]["M1"])
+        if not positive(vol):raise ValueError("Ultra: invalid ATR")
+        return {**config,"ultra_active":True,"scalp_profit_usd":config["ultra_profit_usd"],"max_hold_seconds":config["ultra_hold_seconds"],"atr_stop_mult":market["ultra_distance"]/vol,"target_rr":2.5}
     if config.get("risk_preset") not in ("goal","goal_test"):return config
     from risk_manager import atr
     frames=market["candles"];scalp=market.get("scalp",False)
@@ -55,6 +62,8 @@ def entry_policy(config, market):
 def exit_policy(config,risk,volatility):
     keys=("scalp_profit_usd","max_hold_seconds","exit_fee_buffer_usd","break_even_usd","trailing_start_usd","trailing_distance","max_deviation_points")
     policy={k:config.get(k,0) for k in keys}
+    if config.get("ultra_active"):
+        return {**policy,"ultra":True,"ultra_slippage_reserve":config.get("ultra_slippage_reserve",0),"break_even_usd":0.0,"trailing_start_usd":0.0,"trailing_distance":0.0}
     if config.get("risk_preset","custom")!="custom":
         # No tiny fixed profit taking against a much larger stop.
         policy.update(break_even_usd=risk,trailing_start_usd=1.5*risk,trailing_distance=volatility,

@@ -13,7 +13,7 @@ def risk_config_valid(c):
         v=c.get(key,default)
         if type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=maximum:return False
     if c.get("strict_mode",False) and c.get("min_reward_risk",1.)<=0:return False
-    for k in ("goal_lot","fixed_lot","weekly_profit_limit","max_weekly_loss","profit_lock_start","max_floating_loss","profit_lock_fraction"):
+    for k in ("goal_lot","fixed_lot","ultra_profit_usd","weekly_profit_limit","max_weekly_loss","profit_lock_start","max_floating_loss","profit_lock_fraction"):
         v=c.get(k,0)
         if type(v) not in (int,float) or not math.isfinite(v) or v<0:return False
     if c.get("profit_lock_fraction",0)>1:return False
@@ -22,7 +22,7 @@ def risk_config_valid(c):
     interval=c.get("interval",60)
     count=c.get("max_daily_trades",0); cooldown=c.get("cooldown_seconds",60)
     if type(count) is not int or not 0<=count<=1000 or type(cooldown) is not int or not 0<=cooldown<=3600: return False
-    for key,default,maximum in (("max_loss_streak",0,100),("max_deviation_points",10,1000),("max_hold_seconds",0,86400),("session_start_utc",0,23),("session_end_utc",24,24),("news_before_min",15,240),("news_after_min",15,240),("max_daily_ai_calls",0,100000)):
+    for key,default,maximum in (("max_loss_streak",0,100),("max_deviation_points",10,1000),("max_hold_seconds",0,86400),("ultra_hold_seconds",30,120),("session_start_utc",0,23),("session_end_utc",24,24),("news_before_min",15,240),("news_after_min",15,240),("max_daily_ai_calls",0,100000)):
         value=c.get(key,default)
         if type(value) is not int or not 0<=value<=maximum:return False
     for key in ("max_drawdown_usd","scalp_profit_usd","exit_fee_buffer_usd","break_even_usd","trailing_start_usd","trailing_distance","paper_fee_usd"):
